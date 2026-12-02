@@ -21,6 +21,9 @@ use crate::{
 /// 给脏矩形扩边，覆盖选区边框与尺寸提示的绘制宽度。
 const DIRTY_PAD: i32 = 8;
 
+/// 笔画类脏区在几何外接矩形之外再加的余量：线宽（最大 8）+ 箭头头（12）+ 圆角 AA。
+const STROKE_PAD: i32 = 24;
+
 /// 覆盖层的两个阶段：框选中 / 已有选区可批注。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -98,6 +101,15 @@ impl Selection {
 
 fn rect_contains(r: Rect, p: (f32, f32)) -> bool {
     p.0 >= r.x as f32 && p.0 < (r.x + r.w) as f32 && p.1 >= r.y as f32 && p.1 < (r.y + r.h) as f32
+}
+
+/// 两点的外接矩形（容忍反向拖动，最小 1×1 保证不会传空矩形）。
+fn bbox_of(a: (f32, f32), b: (f32, f32)) -> Rect {
+    let x = a.0.min(b.0).floor() as i32;
+    let y = a.1.min(b.1).floor() as i32;
+    let r = a.0.max(b.0).ceil() as i32;
+    let bot = a.1.max(b.1).ceil() as i32;
+    Rect::new(x, y, (r - x).max(1), (bot - y).max(1))
 }
 
 /// 计算覆盖两次选区（含其遮罩条带）的最小脏矩形。
@@ -212,7 +224,6 @@ struct OverlayWidget {
     hover: Option<usize>,
     hover_btn: Option<usize>,
     window_rects: Vec<Option<Rect>>,
-    last_dirty: Rect,
     bounds: Rect,
     tx: Sender<AppMsg>,
 }
@@ -389,6 +400,40 @@ impl OverlayWidget {
                 h: (cur.1 - first.1).abs(),
                 block: 12,
             }),
+        }
+    }
+
+    /// 绘制拖拽的逐帧失效：只让**新增的笔画像素**进脏区，选区边框、
+    /// 遮罩与工具栏静止不动，避免在大选区里画一笔就重绘整个选区。
+    fn drag_draw(&mut self, pos: (f32, f32), ctx: &mut EventCtx, bounds: Rect) {
+        match Tool::ALL[self.tool] {
+            Tool::Text => {
+                // 文字固定画在落笔点，拖动不产生任何视觉变化。
+                self.current = self.to_image(pos);
+            }
+            Tool::Pen => {
+                let pt = self.to_image(pos);
+                let last = self.points.last().copied().unwrap_or(pt);
+                if (pt.0 - last.0).hypot(pt.1 - last.1) > 1.5 {
+                    self.points.push(pt);
+                    self.current = pt;
+                    // 只画了 last→pt 这一段，之前的段已在持久缓冲里。
+                    let seg = bbox_of(self.to_canvas(last), self.to_canvas(pt));
+                    self.mark_stroke(ctx, seg, bounds);
+                }
+            }
+            _ => {
+                // 矩形 / 椭圆 / 直线 / 箭头 / 马赛克的草稿从落笔点延伸到当前点：
+                // 前后两个外接矩形的并集覆盖「擦旧 + 画新」。
+                let anchor = self.points.first().copied().unwrap_or(self.current);
+                let a = self.to_canvas(anchor);
+                let before = bbox_of(a, self.to_canvas(self.current));
+                let pt = self.to_image(pos);
+                self.current = pt;
+                let after = bbox_of(a, self.to_canvas(pt));
+                let span = union_dirty(before, after, bounds);
+                self.mark_stroke(ctx, span, bounds);
+            }
         }
     }
 
@@ -582,12 +627,17 @@ impl OverlayWidget {
         self.doc.as_ref().map(|d| d.render())
     }
 
-    fn mark_dirty(&mut self, ctx: &mut EventCtx, r: Rect) {
-        let merged = union_dirty(self.last_dirty, r, self.bounds);
-        if !merged.is_empty() {
-            ctx.mark_dirty_rect(merged);
+    /// 失效一笔画的绘制范围：几何外接矩形 + 线宽/箭头余量，钳制在窗口内。
+    fn mark_stroke(&self, ctx: &mut EventCtx, r: Rect, bounds: Rect) {
+        let pad = STROKE_PAD + DIRTY_PAD;
+        let x = (r.x - pad).max(bounds.x);
+        let y = (r.y - pad).max(bounds.y);
+        let right = (r.x + r.w + pad).min(bounds.x + bounds.w);
+        let bottom = (r.y + r.h + pad).min(bounds.y + bounds.h);
+        let rect = Rect::new(x, y, (right - x).max(0), (bottom - y).max(0));
+        if rect.w > 0 && rect.h > 0 {
+            ctx.mark_dirty_rect(rect);
         }
-        self.last_dirty = merged;
     }
 
     /// 选区 + 工具栏的当前视觉区域，用于移动 / 绘制时的局部失效。
@@ -601,6 +651,20 @@ impl OverlayWidget {
         union_dirty(sel, bar, bounds)
     }
 
+    /// 当前工具栏矩形。
+    fn toolbar_rect(&self) -> Rect {
+        ToolbarLayout::new(self.selection, self.bounds).rect
+    }
+
+    /// 文字回显气泡（工具栏上方 30px）+ 工具栏一起失效。
+    fn mark_text_bubble(&self, ctx: &mut EventCtx) {
+        let t = ToolbarLayout::new(self.selection, ctx.bounds()).rect;
+        let r = Rect::new(t.x, t.y - 30, t.w.max(320), t.h + 30);
+        if r.w > 0 && r.h > 0 {
+            ctx.mark_dirty_rect(r);
+        }
+    }
+
     fn enter_editing(&mut self, sel: Selection, ctx: &mut EventCtx) {
         let sel = sel.normalized();
         match self.shot.crop_logical(sel.x, sel.y, sel.w, sel.h) {
@@ -612,7 +676,6 @@ impl OverlayWidget {
                 self.points.clear();
                 self.drag_mode = DragMode::None;
                 ctx.mark_dirty_all();
-                self.last_dirty = Rect::new(0, 0, 0, 0);
             }
             Err(err) => ctx.toast_err(format!("区域裁剪失败: {err}")),
         }
@@ -638,23 +701,26 @@ impl OverlayWidget {
             Action::Tool(idx) => {
                 self.tool = idx;
                 self.armed = true;
+                ctx.mark_dirty_rect(self.toolbar_rect());
             }
             Action::Color(idx) => {
                 self.color_idx = idx;
                 self.armed = true;
+                ctx.mark_dirty_rect(self.toolbar_rect());
             }
             Action::Width(idx) => {
                 self.width_idx = idx;
                 self.armed = true;
+                ctx.mark_dirty_rect(self.toolbar_rect());
             }
-            Action::Undo => {
-                if let Some(doc) = self.doc.as_mut() {
-                    doc.undo();
-                }
-            }
-            Action::Redo => {
-                if let Some(doc) = self.doc.as_mut() {
-                    doc.redo();
+            Action::Undo | Action::Redo => {
+                let changed = match self.doc.as_mut() {
+                    Some(doc) if action == Action::Undo => doc.undo(),
+                    Some(doc) => doc.redo(),
+                    None => false,
+                };
+                if changed {
+                    ctx.mark_dirty_rect(self.visual_dirty(self.bounds));
                 }
             }
             Action::Save => {
@@ -695,7 +761,8 @@ impl OverlayWidget {
                 }
             }
             DragMode::MoveSelection => {
-                // 选区移动后重新裁剪底图，形状坐标相对选区保持不变。
+                // 选区移动后重新裁剪底图。屏幕像素不变（遮罩洞里露的就是这张截图），
+                // 不需要任何失效。
                 let sel = self.selection;
                 if let Ok(img) = self.shot.crop_logical(sel.x, sel.y, sel.w, sel.h)
                     && let Some(doc) = self.doc.as_mut()
@@ -705,6 +772,8 @@ impl OverlayWidget {
                 self.drag_mode = DragMode::None;
             }
             DragMode::Draw => {
+                // 草稿像素在拖拽过程中已经逐帧画上去了，转正不改变任何像素，
+                // 整窗重绘只会带来一次可感知的卡顿。
                 if let Some(shape) = self.draft_shape()
                     && let Some(doc) = self.doc.as_mut()
                 {
@@ -719,8 +788,6 @@ impl OverlayWidget {
             }
             DragMode::None => {}
         }
-        ctx.mark_dirty_all();
-        self.last_dirty = Rect::new(0, 0, 0, 0);
     }
 }
 
@@ -823,14 +890,10 @@ impl Widget for OverlayWidget {
                 self.bounds = bounds;
                 match p.kind {
                     PointerKind::Down if p.button == MouseButton::Left => {
-                        ctx.mark_dirty_all();
-                        self.last_dirty = Rect::new(0, 0, 0, 0);
-
                         if self.phase == Phase::Editing {
                             let layout = ToolbarLayout::new(self.selection, bounds);
                             if let Some(action) = layout.hit(pos) {
                                 self.handle_action(ctx, action);
-                                ctx.mark_dirty_all();
                                 return true;
                             }
                             if self.selection.contains(pos) {
@@ -847,7 +910,8 @@ impl Widget for OverlayWidget {
                                     self.move_origin = self.selection;
                                 }
                             } else {
-                                // 选区外按下：作废原框选，开始新的。
+                                // 选区外按下：作废原框选，开始新的。阶段切换必须整窗失效。
+                                ctx.mark_dirty_all();
                                 self.discard_selection();
                                 self.drag_mode = DragMode::NewSelection;
                             }
@@ -862,8 +926,12 @@ impl Widget for OverlayWidget {
                             self.select_fullscreen(ctx);
                             return true;
                         }
+                        // 0 尺寸选区不可见，只需擦掉正在显示的窗口高亮框。
                         self.pick_idx = self.hover;
                         self.hover = None;
+                        if let Some(r) = self.pick_idx.and_then(|i| self.window_rect(i)) {
+                            ctx.mark_dirty_rect(r);
+                        }
                         self.anchor = pos;
                         self.current = pos;
                         self.selection = Selection {
@@ -883,39 +951,37 @@ impl Widget for OverlayWidget {
                     }
                     PointerKind::Move => {
                         if self.drag_mode != DragMode::None {
-                            let before = self.visual_dirty(bounds);
                             match self.drag_mode {
-                                DragMode::NewSelection => {
-                                    self.current = pos;
-                                    self.selection = Selection {
-                                        x: self.anchor.0,
-                                        y: self.anchor.1,
-                                        w: pos.0 - self.anchor.0,
-                                        h: pos.1 - self.anchor.1,
+                                DragMode::NewSelection | DragMode::MoveSelection => {
+                                    let before = self.visual_dirty(bounds);
+                                    match self.drag_mode {
+                                        DragMode::NewSelection => {
+                                            self.current = pos;
+                                            self.selection = Selection {
+                                                x: self.anchor.0,
+                                                y: self.anchor.1,
+                                                w: pos.0 - self.anchor.0,
+                                                h: pos.1 - self.anchor.1,
+                                            }
+                                            .normalized();
+                                        }
+                                        DragMode::MoveSelection => {
+                                            self.current = pos;
+                                            self.selection = Selection {
+                                                x: self.move_origin.x + pos.0 - self.anchor.0,
+                                                y: self.move_origin.y + pos.1 - self.anchor.1,
+                                                w: self.move_origin.w,
+                                                h: self.move_origin.h,
+                                            };
+                                        }
+                                        _ => {}
                                     }
-                                    .normalized();
+                                    let after = self.visual_dirty(bounds);
+                                    ctx.mark_dirty_rect(union_dirty(before, after, bounds));
                                 }
-                                DragMode::MoveSelection => {
-                                    self.current = pos;
-                                    self.selection = Selection {
-                                        x: self.move_origin.x + pos.0 - self.anchor.0,
-                                        y: self.move_origin.y + pos.1 - self.anchor.1,
-                                        w: self.move_origin.w,
-                                        h: self.move_origin.h,
-                                    };
-                                }
-                                DragMode::Draw => {
-                                    let pt = self.to_image(pos);
-                                    let last = self.current;
-                                    if (pt.0 - last.0).hypot(pt.1 - last.1) > 1.5 {
-                                        self.points.push(pt);
-                                    }
-                                    self.current = pt;
-                                }
+                                DragMode::Draw => self.drag_draw(pos, ctx, bounds),
                                 DragMode::None => {}
                             }
-                            let after = self.visual_dirty(bounds);
-                            self.mark_dirty(ctx, union_dirty(before, after, bounds));
                         } else if self.phase == Phase::Editing {
                             let layout = ToolbarLayout::new(self.selection, bounds);
                             let hit = layout.hover_index(pos);
@@ -961,14 +1027,14 @@ impl Widget for OverlayWidget {
                             if let Some(doc) = self.doc.as_mut() {
                                 doc.undo();
                             }
-                            ctx.mark_dirty_all();
+                            ctx.mark_dirty_rect(self.visual_dirty(ctx.bounds()));
                             true
                         }
                         Key::Char('Y') | Key::Char('y') => {
                             if let Some(doc) = self.doc.as_mut() {
                                 doc.redo();
                             }
-                            ctx.mark_dirty_all();
+                            ctx.mark_dirty_rect(self.visual_dirty(ctx.bounds()));
                             true
                         }
                         Key::Char('S') | Key::Char('s') => {
@@ -986,16 +1052,16 @@ impl Widget for OverlayWidget {
                     && !k.alt
                     && !k.meta
                 {
-                    // 文字工具：先敲内容，再在选区内点击放置。
+                    // 文字工具：先敲内容，再在选区内点击放置。回显气泡贴在工具栏上方。
                     match k.key {
                         Key::Char(c) => {
                             self.text.push(c);
-                            ctx.mark_dirty_all();
+                            self.mark_text_bubble(ctx);
                             true
                         }
                         Key::Backspace => {
                             self.text.pop();
-                            ctx.mark_dirty_all();
+                            self.mark_text_bubble(ctx);
                             true
                         }
                         _ => false,
@@ -1089,7 +1155,6 @@ pub fn overlay_window(
                     hover: None,
                     hover_btn: None,
                     window_rects: window_rects.clone(),
-                    last_dirty: Rect::new(0, 0, 0, 0),
                     bounds: Rect::new(0, 0, 0, 0),
                     tx: tx.clone(),
                 }))
@@ -1145,6 +1210,14 @@ mod tests {
         assert_eq!(d.y, bounds.y);
         assert!(d.x + d.w <= bounds.x + bounds.w);
         assert!(d.y + d.h <= bounds.y + bounds.h);
+    }
+
+    #[test]
+    fn bbox_of_handles_reverse_drag() {
+        let r = bbox_of((120.0, 90.0), (40.0, 30.0));
+        assert_eq!((r.x, r.y, r.w, r.h), (40, 30, 80, 60));
+        let r = bbox_of((5.5, 6.6), (5.5, 6.6));
+        assert_eq!((r.x, r.y, r.w, r.h), (5, 6, 1, 1));
     }
 
     #[test]
