@@ -4,7 +4,6 @@
 
 **K**apture **A**nywhere **P**ainlessly, **T**iny & native — 基于 Rust 2024 + WindUI + XCap 的轻量跨平台截图工具。
 
-[![CI](https://github.com/creator521314/kapt/actions/workflows/ci.yml/badge.svg)](https://github.com/creator521314/kapt/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 </div>
