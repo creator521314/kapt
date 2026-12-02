@@ -199,7 +199,17 @@ impl EditorCanvas {
                 x, y, text, size, ..
             } => {
                 let p = self.to_canvas(bounds, (*x, *y));
-                let rect = Rect::new(p.0 as i32, (p.1 - *size) as i32, 600, (*size * 1.6) as i32);
+                let img = self.image_rect(bounds);
+                // 文字文本框也要裁在原图矩形内，否则贴着右边操作时视觉上会溢出。
+                let max_w = (img.x + img.w) as f32 - p.0;
+                let top = p.1 - *size;
+                let max_h = (img.y + img.h) as f32 - top;
+                let rect = Rect::new(
+                    p.0 as i32,
+                    top as i32,
+                    600.0f32.min(max_w).max(1.0) as i32,
+                    (*size * 1.6).min(max_h).max(1.0) as i32,
+                );
                 canvas.draw_text(text, rect, c, Align::Start, &TextStyle::new(*size));
             }
             Shape::Blur { x, y, w, h, .. } => {
