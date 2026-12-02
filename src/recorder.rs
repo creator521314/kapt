@@ -15,7 +15,7 @@ use gif::{Encoder, Frame, Repeat};
 use image::{RgbaImage, imageops};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use xcap::VideoRecorderOptions;
-use xcap::{CaptureRegion, Monitor};
+use xcap::{CaptureRegion, Frame as XFrame, Monitor, VideoRecorder};
 
 use crate::{
     config::Config,
@@ -40,21 +40,51 @@ pub struct RecordRequest {
 }
 
 /// 正在进行的录制会话；调用 stop 后线程会完成编码。
+///
+/// 注意：macOS 上 xcap 的 `VideoRecorder` 内部持有 `SCStream`（Objective-C
+/// 对象），不是 `Send`，因此必须留在创建它的线程里停止；后台线程只负责
+/// 接收帧，`stop()` 在本线程停掉录制器后再 join 线程取回帧并编码。
 pub struct RecordingSession {
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<Result<PathBuf>>>,
+    recorder: Option<VideoRecorder>,
+    handle: Option<JoinHandle<Vec<XFrame>>>,
+    request: RecordRequest,
+    config: Config,
 }
 
 impl RecordingSession {
     pub fn stop(&mut self) -> Result<PathBuf> {
         self.stop.store(true, Ordering::SeqCst);
+        // 必须在调用线程停止录制器：macOS 的 SCStream 非 Send，
+        // 且 Apple 要求从创建线程停止流。
+        if let Some(recorder) = self.recorder.take() {
+            let _ = recorder.stop();
+        }
         let handle = self
             .handle
             .take()
             .ok_or_else(|| KaptError::Recording("录制线程已经结束".into()))?;
-        handle
+        let collected = handle
             .join()
-            .map_err(|_| KaptError::Recording("录制线程异常退出".into()))?
+            .map_err(|_| KaptError::Recording("录制线程异常退出".into()))?;
+
+        if collected.is_empty() {
+            return Err(KaptError::Recording("没有采集到任何帧".into()));
+        }
+
+        let format = match self.request.format {
+            RecordFormat::Gif => "gif",
+            RecordFormat::Mp4 => "mp4",
+        };
+        let path = exporter::recording_path(&self.config, format)?;
+        match self.request.format {
+            RecordFormat::Gif => {
+                write_gif(&collected, self.request.fps, self.request.max_width, &path)
+            }
+            RecordFormat::Mp4 => write_mp4(&collected, self.request.fps, &path),
+        }?;
+        log::info!("录制已保存: {}", path.display());
+        Ok(path)
     }
 }
 
@@ -85,6 +115,7 @@ pub fn start(request: RecordRequest, config: Config) -> Result<RecordingSession>
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
+    // 采集线程只接收帧；recorder 留给会话持有，在调用线程中停止。
     let handle = std::thread::spawn(move || {
         let mut collected = Vec::new();
         while !stop_flag.load(Ordering::SeqCst) {
@@ -94,28 +125,15 @@ pub fn start(request: RecordRequest, config: Config) -> Result<RecordingSession>
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        let _ = recorder.stop();
-
-        if collected.is_empty() {
-            return Err(KaptError::Recording("没有采集到任何帧".into()));
-        }
-
-        let format = match request.format {
-            RecordFormat::Gif => "gif",
-            RecordFormat::Mp4 => "mp4",
-        };
-        let path = exporter::recording_path(&config, format)?;
-        match request.format {
-            RecordFormat::Gif => write_gif(&collected, request.fps, request.max_width, &path),
-            RecordFormat::Mp4 => write_mp4(&collected, request.fps, &path),
-        }?;
-        log::info!("录制已保存: {}", path.display());
-        Ok(path)
+        collected
     });
 
     Ok(RecordingSession {
         stop,
+        recorder: Some(recorder),
         handle: Some(handle),
+        request,
+        config,
     })
 }
 
