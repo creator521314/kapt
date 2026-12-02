@@ -71,11 +71,6 @@ pub fn list_windows() -> Result<Vec<Window>> {
     Ok(windows)
 }
 
-/// 截取指定窗口。
-pub fn capture_window(window: &Window) -> Result<RgbaImage> {
-    Ok(window.capture_image()?)
-}
-
 impl DesktopShot {
     /// 从拼接图中按**虚拟桌面物理坐标**裁剪。
     pub fn crop_virtual(&self, x: i32, y: i32, w: u32, h: u32) -> Result<RgbaImage> {

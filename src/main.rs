@@ -1,8 +1,8 @@
+mod annotation;
 mod capture;
 mod clipboard;
 mod config;
 mod document;
-mod editor;
 mod error;
 mod exporter;
 mod geometry;
@@ -25,7 +25,6 @@ use xcap::Window;
 use crate::{
     capture::DesktopShot,
     config::{Config, parse_hotkey},
-    document::Document,
     error::Result,
     overlay::Selection,
     recorder::{RecordFormat, RecordRequest, RecordingSession},
@@ -34,13 +33,13 @@ use crate::{
 #[derive(Debug, Clone)]
 pub(crate) enum AppMsg {
     StartCapture,
-    CaptureRegion(Selection),
-    CaptureFull,
-    CaptureWindow(usize),
+    /// 全屏截图：覆盖层直接进入编辑态，选区即整屏。
+    StartCaptureFull,
     ToggleRecording,
-    EditorDone(bool),
+    /// 覆盖层内标注完成后直接保存 / 复制，不再经过独立标注窗口。
+    SaveCapture(RgbaImage),
     /// 把已标注（或原始）的图片钉到桌面；第二个参数是平台的原生屏幕坐标。
-    PinImage(RgbaImage, Option<(i32, i32)>),
+    PinCapture(RgbaImage, Option<(i32, i32)>),
     Cancelled,
     Quit,
 }
@@ -65,10 +64,7 @@ struct Cli {
 struct AppState {
     shot: RefCell<Option<DesktopShot>>,
     windows: RefCell<Vec<Window>>,
-    doc: RefCell<Option<Document>>,
     recording: RefCell<Option<RecordingSession>>,
-    text: Signal<String>,
-    status: Signal<String>,
 }
 
 impl AppState {
@@ -76,10 +72,7 @@ impl AppState {
         Self {
             shot: RefCell::new(None),
             windows: RefCell::new(Vec::new()),
-            doc: RefCell::new(None),
             recording: RefCell::new(None),
-            text: signal(String::new()),
-            status: signal("当前工具：画笔".to_string()),
         }
     }
 }
@@ -209,7 +202,7 @@ fn run_gui(config: Config) -> Result<()> {
             let _ = cap_tx.send(AppMsg::StartCapture);
         })
         .hotkey(full_hk, move |_| {
-            let _ = full_tx.send(AppMsg::CaptureFull);
+            let _ = full_tx.send(AppMsg::StartCaptureFull);
         })
         .hotkey(rec_hk, move |_| {
             let _ = rec_tx.send(AppMsg::ToggleRecording);
@@ -267,86 +260,21 @@ fn handle_message(
     tx: &Sender<AppMsg>,
 ) {
     match msg {
-        AppMsg::StartCapture => match capture::capture_desktop() {
-            Ok(shot) => {
-                let windows = capture::list_windows().unwrap_or_default();
-                *state.shot.borrow_mut() = Some(shot.clone());
-                *state.windows.borrow_mut() = windows;
-                let mask = overlay::parse_mask(&config.overlay.mask);
-                match overlay::overlay_window(
-                    &shot,
-                    &state.windows.borrow(),
-                    mask,
-                    config.overlay.show_size_tip,
-                    tx.clone(),
-                ) {
-                    Ok(req) => ctx.open_window(req),
-                    Err(err) => ctx.toast_err(format!("覆盖层创建失败: {err}")),
-                }
-            }
-            Err(err) => ctx.toast_err(format!("截图失败: {err}")),
-        },
-        AppMsg::CaptureRegion(sel) => {
-            let Some(shot) = state.shot.borrow().clone() else {
-                ctx.toast_err("没有可用的屏幕快照");
-                return;
-            };
-            let placement = Some(shot.screen.native_position(sel.x, sel.y));
-            match shot.crop_logical(sel.x, sel.y, sel.w, sel.h) {
-                Ok(img) => open_editor(ctx, img, state, tx, placement),
-                Err(err) => ctx.toast_err(format!("区域裁剪失败: {err}")),
-            }
-        }
-        AppMsg::CaptureFull => {
-            let img = match state.shot.borrow().as_ref() {
-                Some(shot) => shot.crop_virtual(
-                    shot.screen.min_x,
-                    shot.screen.min_y,
-                    shot.screen.width,
-                    shot.screen.height,
-                ),
-                None => capture::capture_primary(),
-            };
-            match img {
-                Ok(img) => open_editor(ctx, img, state, tx, None),
-                Err(err) => ctx.toast_err(format!("全屏截图失败: {err}")),
-            }
-        }
-        AppMsg::CaptureWindow(idx) => {
-            let window = state.windows.borrow().get(idx).cloned();
-            let Some(window) = window else {
-                ctx.toast_err("目标窗口已关闭");
-                return;
-            };
-            match capture::capture_window(&window) {
-                Ok(img) => open_editor(ctx, img, state, tx, None),
-                Err(err) => ctx.toast_err(format!("窗口截图失败: {err}")),
-            }
-        }
+        AppMsg::StartCapture => start_capture(ctx, state, config, tx, false),
+        AppMsg::StartCaptureFull => start_capture(ctx, state, config, tx, true),
         AppMsg::ToggleRecording => toggle_recording(ctx, state, config),
-        AppMsg::EditorDone(save) => {
-            let doc = state.doc.borrow_mut().take();
-            let Some(doc) = doc else {
-                return;
-            };
-            if !save {
-                ctx.toast("已放弃标注");
-                return;
-            }
-            let img = doc.render();
-            match exporter::save_image(&img, config, "") {
-                Ok(path) => {
-                    ctx.toast_ok(format!("已保存: {}", path.display()));
-                    if config.output.copy_to_clipboard
-                        && let Err(err) = clipboard::put_image(&img)
-                    {
-                        log::warn!("剪贴板写入失败: {err}");
-                    }
+        AppMsg::SaveCapture(img) => match exporter::save_image(&img, config, "") {
+            Ok(path) => {
+                ctx.toast_ok(format!("已保存: {}", path.display()));
+                if config.output.copy_to_clipboard
+                    && let Err(err) = clipboard::put_image(&img)
+                {
+                    log::warn!("剪贴板写入失败: {err}");
                 }
-                Err(err) => ctx.toast_err(format!("保存失败: {err}")),
             }
-        }
-        AppMsg::PinImage(img, placement) => match pin::pin_window(img, placement) {
+            Err(err) => ctx.toast_err(format!("保存失败: {err}")),
+        },
+        AppMsg::PinCapture(img, placement) => match pin::pin_window(img, placement) {
             Ok(req) => ctx.open_window(req),
             Err(err) => ctx.toast_err(format!("贴图失败: {err}")),
         },
@@ -359,20 +287,39 @@ fn handle_message(
     }
 }
 
-fn open_editor(
+fn start_capture(
     ctx: &mut EventCtx,
-    img: RgbaImage,
     state: &Rc<AppState>,
+    config: &Config,
     tx: &Sender<AppMsg>,
-    placement: Option<(i32, i32)>,
+    fullscreen: bool,
 ) {
-    let doc = Document::new(img);
-    *state.doc.borrow_mut() = Some(doc.clone());
-    let text = state.text;
-    let status = state.status;
-    match editor::editor_window(doc, text, status, tx.clone(), placement) {
-        Ok(req) => ctx.open_window(req),
-        Err(err) => ctx.toast_err(format!("标注窗口创建失败: {err}")),
+    match capture::capture_desktop() {
+        Ok(shot) => {
+            let windows = capture::list_windows().unwrap_or_default();
+            *state.shot.borrow_mut() = Some(shot.clone());
+            *state.windows.borrow_mut() = windows;
+            let mask = overlay::parse_mask(&config.overlay.mask);
+            // 选区尺寸必须来自这次刚拍到的快照，不能用上一次的尺寸。
+            let initial = fullscreen.then(|| Selection {
+                x: 0.0,
+                y: 0.0,
+                w: shot.screen.logical_width() as f32,
+                h: shot.screen.logical_height() as f32,
+            });
+            match overlay::overlay_window(
+                &shot,
+                &state.windows.borrow(),
+                mask,
+                config.overlay.show_size_tip,
+                tx.clone(),
+                initial,
+            ) {
+                Ok(req) => ctx.open_window(req),
+                Err(err) => ctx.toast_err(format!("覆盖层创建失败: {err}")),
+            }
+        }
+        Err(err) => ctx.toast_err(format!("截图失败: {err}")),
     }
 }
 

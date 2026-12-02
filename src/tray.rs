@@ -46,7 +46,7 @@ pub fn build_tray(
                 let _ = capture.send(AppMsg::StartCapture);
             }),
             TrayMenuItem::item(format!("全屏截图  {full_hk}"), move |_ctx| {
-                let _ = full.send(AppMsg::CaptureFull);
+                let _ = full.send(AppMsg::StartCaptureFull);
             }),
             TrayMenuItem::item(format!("开始 / 停止录制  {record_hk}"), move |_ctx| {
                 let _ = record.send(AppMsg::ToggleRecording);

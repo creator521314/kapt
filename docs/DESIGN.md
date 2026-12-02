@@ -9,7 +9,7 @@
 
 | 维度 | 结论 |
 | --- | --- |
-| 交互形态 | 全局热键唤起**全屏覆盖层**，拖拽框选区域 / 点选窗口，松手即完成截取 |
+| 交互形态 | 全局热键唤起**全屏覆盖层**，拖拽框选区域 / 点选窗口；选区确定后在覆盖层**原位置图**批注，全程不新开窗口 |
 | 功能范围 | 全屏 / 区域 / 窗口截图、截图后标注、全局热键与托盘常驻、录屏与 GIF |
 | 平台策略 | Windows / macOS / Linux 三端均衡，同一套代码跨平台编译 |
 | 仓库 | `github.com/creator521314/kapt`，公共仓库，MIT 许可证 |
@@ -44,8 +44,7 @@
 flowchart TB
     subgraph UI["WindUI 应用层"]
         Host["App::resident<br/>托盘 + 全局热键 + 单实例"]
-        Overlay["OverlayWindow<br/>自定义 Widget 绘制选区"]
-        Editor["AnnotationWindow<br/>工具栏 + 画布"]
+        Overlay["OverlayWindow<br/>选区 + 原位标注 + 工具栏"]
         Settings["SettingsWindow<br/>热键 / 格式 / 目录"]
     end
 
@@ -59,13 +58,13 @@ flowchart TB
         Record["recorder<br/>xcap VideoRecorder 封装"]
     end
 
-    Host --> Overlay --> Editor
+    Host --> Overlay
     Host --> Settings
     Overlay --> Capture
     Overlay --> Geometry
-    Editor --> Doc
-    Editor --> Encode
-    Editor --> Clip
+    Overlay --> Doc
+    Overlay --> Encode
+    Overlay --> Clip
     Host --> Config
     Host --> Record
     Record --> Encode
@@ -77,10 +76,10 @@ flowchart TB
 | --- | --- | --- |
 | 入口 / 宿主 | `src/main.rs` | 初始化日志与配置、注册热键与托盘、以常驻模式运行事件循环 |
 | 配置 | `src/config.rs` | `Config` 结构、默认热键、路径解析、原子写入 |
+| 标注工具 | `src/annotation.rs` | 工具枚举、色板、线宽、坐标钳制；供覆盖层批注复用 |
 | 几何 | `src/geometry.rs` | 合并多显示器虚拟边界；物理像素 ↔ WindUI 逻辑像素互转 |
 | 截图 | `src/capture.rs` | 封装 xcap：枚举显示器 / 窗口、全屏、区域、窗口截图，返回 `RgbaImage` |
 | 覆盖层 | `src/overlay.rs` | 自定义 `Widget`：绘制静态屏摄底图、遮罩、选区、尺寸提示；处理指针事件 |
-| 标注 | `src/editor.rs` | 标注文档模型、工具状态机、画布绘制、工具条 UI |
 | 贴图 | `src/pin.rs` | 无边框 / 不占任务栏的桌面贴图窗口，可拖动、可关闭 |
 | 导出 | `src/exporter.rs` | 图片格式编码、文件名生成、保存到目录 |
 | 剪贴板 | `src/clipboard.rs` | 图片写入剪贴板，双后端回退 |
@@ -99,7 +98,7 @@ WindUI 0.39 的窗口层目前只在 Linux frameless 路径上利用 ARGB visual
 2. 创建一个 frameless、无任务栏、置顶的 WindUI 窗口，尺寸等于虚拟屏幕；
 3. 在自定义 `Widget::paint` 中把这张截图作为底图绘制，再叠加半透明遮罩与选区；
 4. 用户拖拽产生的坐标换算回物理像素，从原始截图裁剪出结果；
-5. 覆盖层关闭，打开标注窗口。
+5. **不关闭覆盖层**，把裁剪结果作为 `Document` 的原图，在同一个 Widget 内进入标注态。
 
 好处：**完全不依赖窗口透明能力**，三端一致；截图所见即所得；代价是覆盖层显示的画面是触发瞬间的静态帧（与主流截图工具一致）。
 
@@ -126,14 +125,12 @@ stateDiagram-v2
     Idle --> Capturing: 热键 / 托盘 / CLI
     Capturing --> Overlay: 屏摄成功
     Capturing --> Idle: 无显示器 / 权限失败(提示)
-    Overlay --> Overlay: 拖拽更新选区
-    Overlay --> Idle: Esc
-    Overlay --> Cropping: 松开左键 / 双击窗口
-    Cropping --> Editor: 得到 RgbaImage
-    Editor --> Exporting: 保存 / 复制
-    Editor --> Pinning: 钉在桌面
+    Overlay --> Overlay: 拖拽框选 / 移动选区 / 原位批注
+    Overlay --> Overlay: 选区外按下：作废并重选
+    Overlay --> Idle: Esc / 右键 / 取消
+    Overlay --> Exporting: 完成（保存 / 复制）
+    Overlay --> Pinning: 贴图
     Pinning --> Idle: 贴图窗口关闭
-    Editor --> Idle: 取消
     Exporting --> Idle: 完成并 Toast
     Idle --> Recording: 录制热键
     Recording --> Idle: 停止并编码
@@ -171,19 +168,24 @@ pub struct Document {
 - 录制期间托盘图标切换为「录制中」，并再次按热键停止。
 - 平台限制：macOS / Linux 窗口录屏仍为 WIP，首版录制仅支持**屏幕 / 区域**；Windows 支持窗口录制。
 
-### 4.6 PixPin 风格窗口行为
+### 4.6 PixPin 式覆盖层内标注
 
-截图完成后，界面按以下规则呈现（对应 `editor.rs` / `pin.rs`）：
+整个流程只有覆盖层一个窗口（`overlay.rs`），不再有独立的标注窗口（`editor.rs` 已删除）：
 
 | 行为 | 实现 |
 | --- | --- |
-| 标注窗口没有普通标题栏 | `Window::frameless(true)`；顶部加一条 `Element::window_drag()` 自绘拖动条，含标题与关闭按钮，兼顾可移动 / 可关闭 |
-| 工具栏在图片下方 | 布局顺序改为「拖动条 → 画布（`weight(1.0)`）→ 工具行 → 文字与操作行 → 钉在桌面」 |
-| 批注不能超出原图 | `EditorCanvas::to_image()` 对所有指针坐标做 `clamp_to_image()`，越界拖动只沿图片边缘继续画；`document::render()` 的逐像素绘制本身也会丢弃越界像素 |
-| 窗口停留在框选位置 | `AppMsg::CaptureRegion(Selection)` 把 `Selection` 一起带到 `open_editor()`，用 `native_position()` 换算后传给 `Window::position()`；全屏 / 窗口截图没有选区，仍用平台默认摆放 |
-| 截图钉在桌面 | 标注窗口的「钉在桌面」按钮把 `Document::render()` 结果发给 `AppMsg::PinImage`，`pin.rs` 建一个 `frameless + skip_taskbar + position` 的贴图窗口，沿用标注窗口的位置 |
+| 开始截图整屏变暗 | `Phase::Selecting` 且未拖拽时 `paint_mask(..., None)`；开始拖拽后改为「选区外暗、选区内亮」 |
+| 框选后选区恢复原亮度 | `Phase::Editing` 调用 `paint_mask(..., Some(selection))`，四个遮罩矩形绕开选区，底下就是原始屏摄图 |
+| 工具栏在选区下方 | `ToolbarLayout::new()` 按选区水平居中算位置；下方空间不足时翻到选区上方，并钳制在屏幕内 |
+| 无批注时选区内拖动 = 移动选区 | `DragMode::MoveSelection`，记住按下时的选区原点，移动后重新 `crop_logical()` 换底图，形状坐标相对选区不变 |
+| 选区外拖动 = 作废重选 | `discard_selection()` 清空 `Document` 与批注状态，切回 `Phase::Selecting` 并开始新框选 |
+| 有批注后选区锁定 | 一旦 `doc.shapes` 非空（或用户点了工具 / 颜色 / 线宽），选区内拖动改为 `DragMode::Draw`，不再移动选区 |
+| 批注不超出原图 | `to_image()` 用 `clamp_to_image()` 钳制坐标；`document::render()` 也丢弃越界像素 |
+| 保存 / 复制 / 贴图 | 工具栏「完成 / 贴图」直接发 `AppMsg::SaveCapture` / `AppMsg::PinCapture`，覆盖层随即关闭 |
 
-为让每次新截图都按新的选区定位，标注窗口不再使用 `.single("editor")` 复用旧窗口（复用会丢弃新请求的位置，且控件树仍持有旧文档）。贴图窗口不提供始终置顶：WindUI 0.39 没有公开的窗口层级 API，`skip_taskbar` 只能保证不占任务栏。
+工具栏是自绘的（WindUI 没有绝对定位 / 浮层元素），`ToolbarLayout` 同时供绘制与 hit-test 使用，避免两处坐标漂移。文字标注没有输入框，采用「选中文字工具 → 直接键入 → 在选区内点击放置」的方式，键入内容在工具栏上方的小气泡里回显。
+
+贴图窗口不提供始终置顶：WindUI 0.39 没有公开的窗口层级 API，`skip_taskbar` 只能保证不占任务栏。
 
 ### 4.7 配置格式
 
