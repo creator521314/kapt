@@ -70,8 +70,29 @@ Wayland 下窗口截图受桌面门户能力限制，优先使用屏幕 / 区域
 > 功能键（F8/F9/F10）几乎不与系统冲突，注册成功率最高。若你的热键仍无效，
 > 用 `RUST_LOG=info kapt` 启动可看到实际注册的组合与配置文件路径。
 
+**热键可以在设置窗口里改**：托盘菜单 →「设置…」，点击热键框后按下新组合即即时改绑
+并写回配置，无需重启；与其它项冲突的组合会被拒绝。
+
+> **Linux Wayland 用户注意**：Wayland 合成器不把全局按键交给 XWayland，X11 抓键热键
+> 在 GNOME 等桌面下可能收不到。kapt 在 Wayland 会话下改走系统门户
+> （GlobalShortcuts）：首次启动会弹系统对话框确认快捷键，此后全局生效。
+> 应用身份（app-id）所需的 `.desktop` 文件由 kapt 启动时自动安装到
+> `~/.local/share/applications/`，无需手动操作。
+
 配置位于 `~/.config/kapt/config.toml`（Windows 为 `%APPDATA%\creator521314\kapt\config\config.toml`），
 可直接编辑热键，例如 `capture = "Ctrl+Shift+S"`；完整字段见 [`docs/DESIGN.md`](./docs/DESIGN.md)。
+
+## GNOME Wayland 截图说明
+
+GNOME 41+ 封禁了直连 Shell 的截图 D-Bus，portal 非交互截图也被拒绝——常规截图库
+（含 xcap）在 GNOME Wayland 上无法工作。kapt 对此改走 portal **ScreenCast**
+（PipeWire 视频流）：
+
+- 首次截图会弹一次系统授权对话框，选择显示器并点「共享」即可；
+- 授权令牌持久化到配置文件，**下次启动不再弹窗**；
+- 之后每次截图直接取帧，耗时 <50ms；
+- 一帧对应一块显示器，多显示器下其余屏幕暂不可截（设置窗口里可「重新授权屏幕共享」
+  换选显示器）。
 
 ## 架构 / Architecture
 
@@ -79,9 +100,11 @@ Wayland 下窗口截图受桌面门户能力限制，优先使用屏幕 / 区域
 WindUI 宿主（托盘 / 热键 / 单实例）
    ├─ OverlayWindow   屏摄底图 + 遮罩 + 选区 + 工具栏 + 原位置图批注（同一 Widget）
    ├─ PinWindow       桌面贴图（无边框 / 不占任务栏 / 可拖动）
-   └─ SettingsWindow  （规划中）
+   └─ SettingsWindow  热键录制改绑（HotkeyHandle::set）+ 输出选项
 kapt-core
-   ├─ capture / geometry   XCap 截图与多显示器 DPI 映射
+   ├─ capture / geometry   XCap 截图与多显示器 DPI 映射；GNOME Wayland 下走 portal ScreenCast 帧源
+   ├─ wayland_frame        portal ScreenCast + PipeWire 最新帧缓存 + restore token（Linux）
+   ├─ portal_shortcuts     GlobalShortcuts 门户热键（Linux Wayland）
    ├─ document / exporter  标注模型、图片编码、文件名
    ├─ recorder             XCap 帧采集 → GIF / ffmpeg
    └─ clipboard / config   arboard + WindUI 回退
@@ -96,9 +119,10 @@ kapt-core
 - [x] PixPin 式覆盖层内标注：选区内恢复亮度、工具栏跟随选区下方、选区可移动 / 重选 / 批注后锁定
 - [x] 截图 / 标注结果钉在桌面
 - [x] 全局热键 + 系统托盘
+- [x] 设置窗口：热键点击录制即改即存、保存目录选择（系统目录选择框）、格式 / 剪贴板 / 尺寸提示开关、Wayland 帧源重新授权
+- [x] GNOME Wayland：portal ScreenCast 截图帧源 + GlobalShortcuts 热键门户
 - [x] GIF 录制；MP4 通过 ffmpeg 管道
 - [ ] 延时截图、固定区域记忆
-- [ ] 设置面板（热键改绑冲突提示）
 - [ ] macOS / Windows 真机交互回归
 
 ## 许可证 / License

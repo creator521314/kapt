@@ -33,6 +33,7 @@ pub fn build_tray(
     let capture = tx.clone();
     let full = tx.clone();
     let record = tx.clone();
+    let open_settings = tx.clone();
     let quit = tx.clone();
 
     Tray::new()
@@ -50,6 +51,10 @@ pub fn build_tray(
             }),
             TrayMenuItem::item(format!("开始 / 停止录制  {record_hk}"), move |_ctx| {
                 let _ = record.send(AppMsg::ToggleRecording);
+            }),
+            TrayMenuItem::separator(),
+            TrayMenuItem::item("设置…", move |_ctx| {
+                let _ = open_settings.send(AppMsg::OpenSettings);
             }),
             TrayMenuItem::separator(),
             TrayMenuItem::item("退出 kapt", move |ctx| {

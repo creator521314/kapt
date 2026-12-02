@@ -9,9 +9,14 @@ mod geometry;
 mod overlay;
 mod pin;
 mod recorder;
+#[cfg(target_os = "linux")]
+mod wayland_frame;
+#[cfg(target_os = "linux")]
+mod portal_shortcuts;
+mod settings;
 mod tray;
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, thread, time::Duration};
 
 use clap::Parser;
 use image::RgbaImage;
@@ -23,11 +28,11 @@ use windui::{
 use xcap::Window;
 
 use crate::{
-    capture::DesktopShot,
     config::{Config, parse_hotkey},
     error::Result,
-    overlay::Selection,
+    geometry::VirtualScreen,
     recorder::{RecordFormat, RecordRequest, RecordingSession},
+    settings::{HotkeySet, settings_window},
 };
 
 #[derive(Debug, Clone)]
@@ -36,11 +41,22 @@ pub(crate) enum AppMsg {
     /// 全屏截图：覆盖层直接进入编辑态，选区即整屏。
     StartCaptureFull,
     ToggleRecording,
+    /// 打开设置窗口（单例）。
+    OpenSettings,
+    /// 后台截图线程完成：UI 线程据此构建并打开覆盖层。
+    CaptureReady(RgbaImage, VirtualScreen, bool),
+    CaptureFailed(String),
     /// 覆盖层内标注完成后直接保存 / 复制，不再经过独立标注窗口。
     SaveCapture(RgbaImage),
     /// 把已标注（或原始）的图片钉到桌面；第二个参数是平台的原生屏幕坐标。
     PinCapture(RgbaImage, Option<(i32, i32)>),
     Cancelled,
+    /// GlobalShortcuts 门户绑定结果（Linux Wayland）。
+    #[cfg(target_os = "linux")]
+    PortalShortcutsBound(bool),
+    /// 设置窗口选好保存目录（FileChooser 门户回传的 URI）。
+    SaveDirPicked(String),
+    SaveDirPickFailed(String),
     Quit,
 }
 
@@ -62,17 +78,23 @@ struct Cli {
 }
 
 struct AppState {
-    shot: RefCell<Option<DesktopShot>>,
+    /// 运行期可变的配置（设置窗口即时修改，截图 / 导出即时读取）。
+    config: Rc<RefCell<Config>>,
+    shot: RefCell<Option<capture::DesktopShot>>,
     windows: RefCell<Vec<Window>>,
     recording: RefCell<Option<RecordingSession>>,
+    /// 全局热键改绑句柄；App 构建完成后填充，设置窗口读取。
+    hotkeys: Rc<RefCell<Option<HotkeySet>>>,
 }
 
 impl AppState {
-    fn new() -> Self {
+    fn new(config: Config) -> Self {
         Self {
+            config: Rc::new(RefCell::new(config)),
             shot: RefCell::new(None),
             windows: RefCell::new(Vec::new()),
             recording: RefCell::new(None),
+            hotkeys: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -150,27 +172,19 @@ fn run_cli(cli: &Cli, config: &Config) -> Result<()> {
 }
 
 fn run_gui(config: Config) -> Result<()> {
-    let state = Rc::new(AppState::new());
+    let state = Rc::new(AppState::new(config.clone()));
     let mut app = App::resident("kapt").icon(brand_icon());
 
     let quit_handle = Rc::new(RefCell::new(Some(app.tray_handle())));
     let tx_slot: Rc<RefCell<Option<Sender<AppMsg>>>> = Rc::new(RefCell::new(None));
 
     let handler_state = state.clone();
-    let handler_config = config.clone();
     let handler_quit = quit_handle.clone();
     let slot = tx_slot.clone();
     let tx = app.channel::<AppMsg>(move |ctx, msg| {
         let current = slot.borrow().clone();
         if let Some(tx) = current {
-            handle_message(
-                ctx,
-                msg,
-                &handler_state,
-                &handler_config,
-                &handler_quit,
-                &tx,
-            );
+            handle_message(ctx, msg, &handler_state, &handler_quit, &tx);
         }
     });
     *tx_slot.borrow_mut() = Some(tx.clone());
@@ -179,36 +193,49 @@ fn run_gui(config: Config) -> Result<()> {
     let full_tx = tx.clone();
     let rec_tx = tx.clone();
 
-    let cap_hk = fallback_hotkey(&config.hotkeys.capture, "F9");
-    let full_hk = fallback_hotkey(&config.hotkeys.fullscreen, "F10");
-    let rec_hk = fallback_hotkey(&config.hotkeys.record, "F8");
+    let cfg = state.config.borrow().clone();
+    let cap_hk = fallback_hotkey(&cfg.hotkeys.capture, "F9");
+    let full_hk = fallback_hotkey(&cfg.hotkeys.fullscreen, "F10");
+    let rec_hk = fallback_hotkey(&cfg.hotkeys.record, "F8");
 
     // 全局热键被占用时 WindUI 会静默跳过注册，用户只看到「按了没反应」。
     // 启动时把实际解析出的组合打到日志（RUST_LOG=info 可见），便于排查。
     log::info!(
         "注册全局热键：框选截图={cap_hk:?} 全屏截图={full_hk:?} 录制={rec_hk:?}\n\
-         若热键无效，通常是被系统/其他软件占用：请编辑 {:?} 更换为功能键（如 F9）。",
+         若热键无效，通常是被系统/其他软件占用，或当前是 Wayland 桌面（X11 抓键收不到，\
+         由系统门户接管）：请编辑 {:?} 更换组合，或在设置窗口里调整。",
         Config::path()
     );
 
-    app = app
-        .tray(tray::build_tray(
-            tx.clone(),
-            format_hotkey(&cap_hk),
-            format_hotkey(&full_hk),
-            format_hotkey(&rec_hk),
-        ))
-        .hotkey(cap_hk, move |_| {
+    let hotkeys = Rc::new(RefCell::new(Some(HotkeySet {
+        capture: app.hotkey_handle(cap_hk, move |_| {
             let _ = cap_tx.send(AppMsg::StartCapture);
-        })
-        .hotkey(full_hk, move |_| {
+        }),
+        fullscreen: app.hotkey_handle(full_hk, move |_| {
             let _ = full_tx.send(AppMsg::StartCaptureFull);
-        })
-        .hotkey(rec_hk, move |_| {
+        }),
+        record: app.hotkey_handle(rec_hk, move |_| {
             let _ = rec_tx.send(AppMsg::ToggleRecording);
-        });
+        }),
+    })));
+    *state.hotkeys.borrow_mut() = (*hotkeys).borrow().clone();
 
-    log::info!("kapt 已启动，按 {} 开始截图", config.hotkeys.capture);
+    // Wayland 桌面：X11 GrabKey 收不到全局按键，改走 GlobalShortcuts 门户。
+    // 门户不可用（无后端 / 非 Wayland 会话）时自然回退上面的 X11 抓键。
+    #[cfg(target_os = "linux")]
+    if wayland_frame::wayland_session() {
+        portal_shortcuts::ensure_app_identity();
+        portal_shortcuts::start(tx.clone(), &cfg.hotkeys);
+    }
+
+    app = app.tray(tray::build_tray(
+        tx.clone(),
+        config::format_hotkey(&cap_hk),
+        config::format_hotkey(&full_hk),
+        config::format_hotkey(&rec_hk),
+    ));
+
+    log::info!("kapt 已启动，按 {} 开始截图", cfg.hotkeys.capture);
     app.run_resident();
     Ok(())
 }
@@ -219,51 +246,37 @@ fn fallback_hotkey(raw: &str, fallback: &str) -> Hotkey {
         .unwrap_or_else(|_| Hotkey::new(Key::F(9)))
 }
 
-/// 把 Hotkey 渲染为托盘菜单里可读的中文描述。
-fn format_hotkey(hk: &Hotkey) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if hk.mods.ctrl {
-        parts.push("Ctrl".into());
-    }
-    if hk.mods.alt {
-        parts.push("Alt".into());
-    }
-    if hk.mods.shift {
-        parts.push("Shift".into());
-    }
-    if hk.mods.meta {
-        parts.push("Win".into());
-    }
-    let key = match hk.key {
-        Key::Char(c) => c.to_string(),
-        Key::F(n) => format!("F{n}"),
-        Key::Enter => "Enter".into(),
-        Key::Space => "Space".into(),
-        Key::Tab => "Tab".into(),
-        Key::Escape => "Esc".into(),
-        Key::Up => "↑".into(),
-        Key::Down => "↓".into(),
-        Key::Left => "←".into(),
-        Key::Right => "→".into(),
-        other => format!("{other:?}"),
-    };
-    parts.push(key);
-    parts.join("+")
-}
-
 fn handle_message(
     ctx: &mut EventCtx,
     msg: AppMsg,
     state: &Rc<AppState>,
-    config: &Config,
     quit: &Rc<RefCell<Option<TrayHandle>>>,
     tx: &Sender<AppMsg>,
 ) {
+    let config = state.config.borrow().clone();
     match msg {
-        AppMsg::StartCapture => start_capture(ctx, state, config, tx, false),
-        AppMsg::StartCaptureFull => start_capture(ctx, state, config, tx, true),
-        AppMsg::ToggleRecording => toggle_recording(ctx, state, config),
-        AppMsg::SaveCapture(img) => match exporter::save_image(&img, config, "") {
+        AppMsg::StartCapture => start_capture(ctx, state, tx, false),
+        AppMsg::StartCaptureFull => start_capture(ctx, state, tx, true),
+        AppMsg::OpenSettings => {
+            ctx.open_window(settings_window(
+                state.config.clone(),
+                state.hotkeys.clone(),
+                tx.clone(),
+            ));
+        }
+        AppMsg::CaptureReady(image, screen, fullscreen) => {
+            let shot = capture::DesktopShot {
+                image,
+                screen,
+                monitors: Vec::new(),
+            };
+            *state.shot.borrow_mut() = Some(shot.clone());
+            *state.windows.borrow_mut() = Vec::new();
+            open_overlay(ctx, state, &config, tx, fullscreen, shot);
+        }
+        AppMsg::CaptureFailed(err) => ctx.toast_err(format!("截图失败: {err}")),
+        AppMsg::ToggleRecording => toggle_recording(ctx, state, &config),
+        AppMsg::SaveCapture(img) => match exporter::save_image(&img, &config, "") {
             Ok(path) => {
                 ctx.toast_ok(format!("已保存: {}", path.display()));
                 if config.output.copy_to_clipboard
@@ -279,6 +292,29 @@ fn handle_message(
             Err(err) => ctx.toast_err(format!("贴图失败: {err}")),
         },
         AppMsg::Cancelled => {}
+        #[cfg(target_os = "linux")]
+        AppMsg::PortalShortcutsBound(ok) => {
+            if ok {
+                ctx.toast_ok("已通过系统门户注册全局快捷键，请在弹窗中确认");
+            } else {
+                ctx.toast_err("系统门户不支持全局快捷键，热键可能在 Wayland 下无效");
+            }
+        }
+        AppMsg::SaveDirPicked(uri) => {
+            let path = config::uri_to_path(&uri);
+            {
+                let mut cfg = state.config.borrow_mut();
+                cfg.output.dir = path.clone();
+                if let Err(err) = cfg.save() {
+                    ctx.toast_err(format!("保存配置失败: {err}"));
+                    return;
+                }
+            }
+            ctx.toast_ok(format!("保存目录已改为 {path}"));
+        }
+        AppMsg::SaveDirPickFailed(err) => {
+            ctx.toast_err(format!("未修改保存目录: {err}"));
+        }
         AppMsg::Quit => {
             if let Some(handle) = quit.borrow().as_ref() {
                 handle.quit();
@@ -287,39 +323,43 @@ fn handle_message(
     }
 }
 
-fn start_capture(
+/// 异步启动截图：UI 线程只发消息，截屏（含首次 portal 授权等待）在后台线程完成。
+/// portal 授权弹窗可能持续几十秒，绝不能阻塞常驻应用的事件循环。
+fn start_capture(ctx: &mut EventCtx, _state: &Rc<AppState>, tx: &Sender<AppMsg>, fullscreen: bool) {
+    ctx.toast("正在准备截图…");
+    let tx = tx.clone();
+    thread::spawn(move || match capture::capture_desktop() {
+        Ok(shot) => {
+            let _ = tx.send(AppMsg::CaptureReady(shot.image, shot.screen, fullscreen));
+        }
+        Err(err) => {
+            let _ = tx.send(AppMsg::CaptureFailed(err.to_string()));
+        }
+    });
+}
+
+/// 在 UI 线程把快照变成覆盖层窗口。窗口枚举放回 UI 线程（xcap 的 Window 非 Send）。
+fn open_overlay(
     ctx: &mut EventCtx,
     state: &Rc<AppState>,
     config: &Config,
     tx: &Sender<AppMsg>,
     fullscreen: bool,
+    shot: capture::DesktopShot,
 ) {
-    match capture::capture_desktop() {
-        Ok(shot) => {
-            let windows = capture::list_windows().unwrap_or_default();
-            *state.shot.borrow_mut() = Some(shot.clone());
-            *state.windows.borrow_mut() = windows;
-            let mask = overlay::parse_mask(&config.overlay.mask);
-            // 选区尺寸必须来自这次刚拍到的快照，不能用上一次的尺寸。
-            let initial = fullscreen.then(|| Selection {
-                x: 0.0,
-                y: 0.0,
-                w: shot.screen.logical_width() as f32,
-                h: shot.screen.logical_height() as f32,
-            });
-            match overlay::overlay_window(
-                &shot,
-                &state.windows.borrow(),
-                mask,
-                config.overlay.show_size_tip,
-                tx.clone(),
-                initial,
-            ) {
-                Ok(req) => ctx.open_window(req),
-                Err(err) => ctx.toast_err(format!("覆盖层创建失败: {err}")),
-            }
-        }
-        Err(err) => ctx.toast_err(format!("截图失败: {err}")),
+    let windows = capture::list_windows().unwrap_or_default();
+    *state.windows.borrow_mut() = windows.clone();
+    let mask = overlay::parse_mask(&config.overlay.mask);
+    // 选区尺寸必须来自这次刚拍到的快照，不能用上一次的尺寸。
+    let initial = fullscreen.then(|| overlay::Selection {
+        x: 0.0,
+        y: 0.0,
+        w: shot.screen.logical_width() as f32,
+        h: shot.screen.logical_height() as f32,
+    });
+    match overlay::overlay_window(&shot, &windows, mask, config.overlay.show_size_tip, tx.clone(), initial) {
+        Ok(req) => ctx.open_window(req),
+        Err(err) => ctx.toast_err(format!("覆盖层创建失败: {err}")),
     }
 }
 

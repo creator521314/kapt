@@ -28,6 +28,13 @@ pub enum KaptError {
     #[error("截图失败: {0}")]
     Capture(#[from] xcap::XCapError),
 
+    #[error("屏幕捕获失败: {0}")]
+    Screen(String),
+
+    #[cfg(target_os = "linux")]
+    #[error("PipeWire 帧流错误: {0}")]
+    PipeWire(#[from] pipewire::Error),
+
     #[error("图片处理失败: {0}")]
     Image(#[from] image::ImageError),
 

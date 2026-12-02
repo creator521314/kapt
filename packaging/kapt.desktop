@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=kapt
+GenericName=Screenshot Tool
+Comment=轻量跨平台截图 / 标注 / 录屏工具
+Comment[en]=Lightweight cross-platform screenshot, annotation and recording tool
+Exec=kapt
+Icon=kapt
+Terminal=false
+Categories=Utility;Graphics;
+StartupWMClass=kapt
+X-GNOME-UsesNotifications=true

@@ -6,3 +6,4 @@ kapt-config.toml
 *.log
 .idea/
 .vscode/
+.workbuddy/

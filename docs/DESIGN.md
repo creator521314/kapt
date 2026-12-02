@@ -211,6 +211,9 @@ show_size_tip = true
 fps = 15
 gif_max_width = 960
 format = "gif"          # gif | mp4
+
+[wayland]
+restore_token = ""      # portal ScreenCast 持久授权令牌（GNOME/KDE 签发，勿手改）
 ```
 
 默认热键选用功能键（F8/F9/F10）而非 `Ctrl+Alt+字母`：Windows 上后者常被 AltGr / 输入法占用，
@@ -218,7 +221,13 @@ format = "gif"          # gif | mp4
 `parse_hotkey()`，其中单独的 `F` 必须识别为字母键而非功能键前缀（否则 `Ctrl+Alt+F`
 会回退成 `Ctrl+Alt+S` 造成冲突）。启动时以 info 日志打印实际注册的组合，便于排查。
 
-修改配置文件后需重启生效。
+热键也可以在**设置窗口**（托盘菜单 →「设置…」）里改：点击热键框后按下新组合即
+即时改绑（`HotkeyHandle::set`）并写回配置，无需重启；同一组合被另一项占用时会拒绝。
+
+保存目录同样在设置窗口配置：点击「保存目录」行走系统目录选择框（Linux 走 portal
+FileChooser，选中即写回 `output.dir` 并持久化；`~` 前缀路径在保存时自动展开）。
+
+修改配置文件后需重启生效（设置窗口内的修改除外，它们即时生效）。
 
 ## 5. 跨平台适配与权限
 
@@ -227,9 +236,30 @@ format = "gif"          # gif | mp4
 | Windows 10+ | 无 | 无 | MSVC Build Tools / Windows SDK | 使用 WGC 需启用 xcap `wgc` feature |
 | macOS 10.15+ | 屏幕录制授权 | 屏幕录制授权 | Xcode CLT | 首次运行引导至「系统设置 → 隐私与安全性」 |
 | Linux X11 | 无 | 无 | `libxcb1-dev libxrandr-dev libdbus-1-dev libgbm-dev` | 无合成器时遮罩仍可用 |
-| Linux Wayland | 需桌面门户授权 | 需 pipewire 门户 | `libpipewire-0.3-dev libwayland-dev libegl-dev libclang-dev libgbm-dev` | 窗口截图受限，优先用屏幕 / 区域 |
+| Linux Wayland | 需桌面门户授权（首帧前弹一次） | 需 pipewire 门户 | `libpipewire-0.3-dev libwayland-dev libegl-dev libclang-dev libgbm-dev` | 窗口截图受限，优先用屏幕 / 区域 |
 
-WindUI 默认启用 `wayland` feature；如需强制 XWayland，可用 `--no-default-features --features svg,d2d` 构建。
+### 5.1 GNOME / Wayland 截图与热键的特殊通路
+
+GNOME 41+ 禁止普通应用直连 `org.gnome.Shell.Screenshot`，portal 的非交互截图也被拒绝，
+`libwayshot` 只支持 wlroots 系合成器 —— xcap 的静态截图在 GNOME Wayland 上不可用。
+kapt 对此的对策（见 `src/wayland_frame.rs`）：
+
+- **截图**：走 portal **ScreenCast**（PipeWire 视频流）。首次截图弹一次授权对话框，
+  之后帧流常驻更新「最新帧」缓存，每次截图取帧 <50ms。GNOME 签发的 `restore_token`
+  持久化到配置，**下次启动不再弹窗**。一帧对应一块显示器，多显示器下其余屏幕暂不支持。
+- **热键**：windui 的全局热键走 X11 `GrabKey`，而常驻模式只能以 X11（XWayland）运行，
+  Wayland 合成器不把全局按键投递给 XWayland —— 表现为「热键绑了但按了没反应」。
+  Wayland 会话下 kapt 改走 portal **GlobalShortcuts**（`src/portal_shortcuts.rs`）：
+  启动时声明三个快捷键，用户在系统弹窗中确认（可改触发键），合成器全局分发。
+  门户不可用时自动回退 X11 抓键。
+- 门户按 app-id 识别应用：非 flatpak 应用必须能匹配到 `.desktop` 文件，否则报
+  `An app id is required`。kapt 启动时自动把 desktop 文件安装到
+  `~/.local/share/applications/`（`Exec` 跟随当前二进制路径，幂等，见
+  `portal_shortcuts::ensure_app_identity()`）；`packaging/kapt.desktop` 是系统
+  安装时手动部署的模板。
+
+WindUI 默认启用 `wayland` feature；常驻模式目前只支持 X11 后端（经 XWayland 运行），
+`WINDUI_BACKEND=wayland` 在 resident 模式下会被忽略。
 
 ## 6. 错误模型与可观测性
 
@@ -242,12 +272,13 @@ WindUI 默认启用 `wayland` feature；如需强制 XWayland，可用 `--no-def
 | 版本 | 内容 |
 | --- | --- |
 | v0.1（本仓库） | 完整骨架 + 三端可编译：覆盖层选区、截图保存/复制、标注基础形状、托盘热键、GIF 录制 |
-| v0.2 | 窗口点选高亮、延时截图、固定区域记忆、配置 GUI |
+| v0.1.1（本次） | GNOME Wayland 截图通路（portal ScreenCast + restore token）、截图异步化（UI 不再被阻塞）、设置窗口（热键即改即存）、Wayland 热键走 GlobalShortcuts 门户 |
+| v0.2 | 窗口点选高亮、延时截图、固定区域记忆、配置 GUI（已完成一部分） |
 | v0.3 | MP4 编码完善、OCR 插件点、多语言（i18n） |
 
 ## 8. 风险清单
 
 1. WindUI 0.39 仍在快速迭代，公开 API 可能在小版本变动 → 依赖锁定到 `0.39.x`。
-2. xcap 的 Wayland 窗口截图与窗口录制尚未完成 → UI 层对不支持能力做置灰与提示。
-3. 全局热键是系统独占资源，冲突时静默失败 → 在设置页提供改绑入口并提示冲突。
+2. xcap 的 Wayland 窗口截图与窗口录制尚未完成 → 静态截图改走自有 portal ScreenCast 帧源（见 5.1），窗口截图仍受限。
+3. 全局热键是系统独占资源，冲突时静默失败 → 设置窗口提供改绑入口并做组合冲突检查；Wayland 下由门户接管。
 4. 沙箱环境只有 Linux，Windows / macOS 仅做交叉编译检查，实际交互需在这些平台实测。
