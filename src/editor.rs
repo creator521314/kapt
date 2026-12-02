@@ -71,6 +71,12 @@ fn color_to_rgba8(c: Color) -> Rgba8 {
     [c.r, c.g, c.b, c.a]
 }
 
+/// 把画布上的点限制在原图内。PixPin 的标注不会溢出截图边界，
+/// 指针拖到图片外时只沿边缘继续画。
+fn clamp_to_image(p: (f32, f32), w: u32, h: u32) -> (f32, f32) {
+    (p.0.clamp(0.0, w as f32), p.1.clamp(0.0, h as f32))
+}
+
 struct EditorCanvas {
     doc: Rc<RefCell<Document>>,
     tool: Rc<RefCell<Tool>>,
@@ -104,9 +110,14 @@ impl EditorCanvas {
     fn to_image(&self, bounds: Rect, p: (f32, f32)) -> (f32, f32) {
         let r = self.image_rect(bounds);
         let doc = self.doc.borrow();
-        (
-            (p.0 - r.x as f32) * doc.image.width() as f32 / r.w.max(1) as f32,
-            (p.1 - r.y as f32) * doc.image.height() as f32 / r.h.max(1) as f32,
+        let (iw, ih) = (doc.image.width(), doc.image.height());
+        clamp_to_image(
+            (
+                (p.0 - r.x as f32) * iw as f32 / r.w.max(1) as f32,
+                (p.1 - r.y as f32) * ih as f32 / r.h.max(1) as f32,
+            ),
+            iw,
+            ih,
         )
     }
 
@@ -349,6 +360,7 @@ pub fn editor_window(
     text: Signal<String>,
     status: Signal<String>,
     tx: Sender<AppMsg>,
+    placement: Option<(i32, i32)>,
 ) -> crate::error::Result<WindowRequest> {
     let width = doc.image.width().clamp(720, 1500) as i32;
     let height = doc.image.height().clamp(520, 940) as i32 + 130;
@@ -370,8 +382,16 @@ pub fn editor_window(
     let shortcut_status = status;
     let shortcut_tx = tx.clone();
 
-    Ok(Window::new("kapt — 标注", width, height)
-        .single("editor")
+    let mut window = Window::new("kapt — 标注", width, height)
+        // PixPin 风格：没有系统标题栏，用顶部的自绘拖动条代替。
+        .frameless(true)
+        .resizable(true)
+        .min_size(420, 340);
+    if let Some((x, y)) = placement {
+        window = window.position(x, y);
+    }
+
+    Ok(window
         .on_shortcut(move |ctx, ev| {
             if !ev.pressed || !ev.ctrl {
                 return false;
@@ -446,105 +466,158 @@ pub fn editor_window(
 
             Element::col()
                 .fill()
-                .spacing(10)
-                .padding(14)
-                // 浮动工具栏：Surface 底 + 圆角 + 轻投影。
+                .spacing(0)
+                // 无系统标题栏，用自绘拖动条移动窗口。
                 .child(
                     Element::row()
-                        .spacing(4)
-                        .padding_xy(10, 8)
+                        .height(36)
+                        .padding_xy(12, 0)
+                        .spacing(6)
+                        .window_drag()
                         .bg_role(Role::SurfaceAlt)
-                        .corner(12.0)
-                        .shadow(Shadow::new(0.0, 2.0, 10.0, Color::rgba(0, 0, 0, 60)))
-                        .child(tool_button("✎", 0, "画笔  ✎"))
-                        .child(tool_button("▭", 1, "矩形  ▭"))
-                        .child(tool_button("◯", 2, "椭圆  ◯"))
-                        .child(tool_button("╱", 3, "直线  ╱"))
-                        .child(tool_button("↗", 4, "箭头  ↗"))
-                        .child(tool_button("T", 5, "文字  T"))
-                        .child(tool_button("▦", 6, "马赛克  ▦"))
-                        .child(Element::divider().margin_xy(6, 2))
-                        // 颜色色块（可展开完整取色面板）。
-                        .child(Element::color_picker_opts(
-                            col,
-                            ColorPickerOpts::default()
-                                .alpha(false)
-                                .hex(false)
-                                .trigger_text(false),
-                        ))
-                        .child(Element::divider().margin_xy(6, 2))
-                        .child(swatch_button(PALETTE[0]))
-                        .child(swatch_button(PALETTE[1]))
-                        .child(swatch_button(PALETTE[2]))
-                        .child(swatch_button(PALETTE[3]))
-                        .child(swatch_button(PALETTE[4]))
-                        .child(swatch_button(PALETTE[5]))
-                        .child(swatch_button(PALETTE[6]))
-                        .child(swatch_button(PALETTE[7]))
-                        .child(Element::divider().margin_xy(6, 2))
-                        // 线宽选择。
-                        .child(
-                            Element::segmented(vec!["细", "中", "粗"], wi).on_segment_change({
-                                let pw = pw.clone();
-                                move |_ctx, idx| {
-                                    *pw.borrow_mut() = WIDTHS[idx.min(WIDTHS.len() - 1)];
-                                }
-                            }),
-                        )
-                        .child(Element::divider().margin_xy(6, 2))
-                        .child(Element::icon_button("↶").tooltip("撤销  Ctrl+Z").on_click({
-                            let d = d.clone();
-                            move |ctx| {
-                                if d.borrow_mut().undo() {
-                                    s.set("已撤销".to_string());
-                                    ctx.mark_dirty_all();
-                                }
-                            }
-                        }))
-                        .child(Element::icon_button("↷").tooltip("重做  Ctrl+Y").on_click({
-                            let d = d.clone();
-                            move |ctx| {
-                                if d.borrow_mut().redo() {
-                                    s.set("已重做".to_string());
-                                    ctx.mark_dirty_all();
-                                }
-                            }
-                        })),
-                )
-                // 第二行：文字输入 + 操作按钮。
-                .child(
-                    Element::row()
-                        .spacing(8)
-                        .child(Element::label("文字：").fg_role(Role::TextMuted))
-                        .child(Element::text_input(text, "输入文字标注后点击画布放置").width(300))
-                        .child(Element::label_signal(status).fg_role(Role::TextMuted))
+                        .child(Element::label("kapt — 标注").fg_role(Role::TextMuted))
                         .child(Element::flex_spacer())
-                        .child(Element::button("取消").outline().on_click({
-                            let tx_cancel = tx.clone();
+                        .child(Element::icon_button("✕").tooltip("关闭").on_click(|ctx| {
+                            ctx.request_close();
+                        })),
+                )
+                // 画布在上：标注被严格限制在原图范围内。
+                .child(Element::col().fill().weight(1.0).padding(12).child(
+                    Element::leaf().fill().weight(1.0).widget(EditorCanvas {
+                        doc: d.clone(),
+                        tool: t.clone(),
+                        color: col,
+                        width: pw.clone(),
+                        text,
+                        image: image.clone(),
+                        bounds: bounds.clone(),
+                        dragging: dragging.clone(),
+                        points: points.clone(),
+                        current: current.clone(),
+                    }),
+                ))
+                // 工具栏在图片下方：Surface 底 + 圆角 + 轻投影。
+                .child(
+                    Element::col()
+                        .spacing(8)
+                        .padding(12)
+                        .child(
+                            Element::row()
+                                .spacing(4)
+                                .padding_xy(10, 8)
+                                .bg_role(Role::SurfaceAlt)
+                                .corner(12.0)
+                                .shadow(Shadow::new(0.0, 2.0, 10.0, Color::rgba(0, 0, 0, 60)))
+                                .child(tool_button("✎", 0, "画笔  ✎"))
+                                .child(tool_button("▭", 1, "矩形  ▭"))
+                                .child(tool_button("◯", 2, "椭圆  ◯"))
+                                .child(tool_button("╱", 3, "直线  ╱"))
+                                .child(tool_button("↗", 4, "箭头  ↗"))
+                                .child(tool_button("T", 5, "文字  T"))
+                                .child(tool_button("▦", 6, "马赛克  ▦"))
+                                .child(Element::divider().margin_xy(6, 2))
+                                // 颜色色块（可展开完整取色面板）。
+                                .child(Element::color_picker_opts(
+                                    col,
+                                    ColorPickerOpts::default()
+                                        .alpha(false)
+                                        .hex(false)
+                                        .trigger_text(false),
+                                ))
+                                .child(Element::divider().margin_xy(6, 2))
+                                .child(swatch_button(PALETTE[0]))
+                                .child(swatch_button(PALETTE[1]))
+                                .child(swatch_button(PALETTE[2]))
+                                .child(swatch_button(PALETTE[3]))
+                                .child(swatch_button(PALETTE[4]))
+                                .child(swatch_button(PALETTE[5]))
+                                .child(swatch_button(PALETTE[6]))
+                                .child(swatch_button(PALETTE[7]))
+                                .child(Element::divider().margin_xy(6, 2))
+                                // 线宽选择。
+                                .child(
+                                    Element::segmented(vec!["细", "中", "粗"], wi)
+                                        .on_segment_change({
+                                            let pw = pw.clone();
+                                            move |_ctx, idx| {
+                                                *pw.borrow_mut() =
+                                                    WIDTHS[idx.min(WIDTHS.len() - 1)];
+                                            }
+                                        }),
+                                )
+                                .child(Element::divider().margin_xy(6, 2))
+                                .child(Element::icon_button("↶").tooltip("撤销  Ctrl+Z").on_click(
+                                    {
+                                        let d = d.clone();
+                                        move |ctx| {
+                                            if d.borrow_mut().undo() {
+                                                s.set("已撤销".to_string());
+                                                ctx.mark_dirty_all();
+                                            }
+                                        }
+                                    },
+                                ))
+                                .child(Element::icon_button("↷").tooltip("重做  Ctrl+Y").on_click(
+                                    {
+                                        let d = d.clone();
+                                        move |ctx| {
+                                            if d.borrow_mut().redo() {
+                                                s.set("已重做".to_string());
+                                                ctx.mark_dirty_all();
+                                            }
+                                        }
+                                    },
+                                )),
+                        )
+                        // 第二行：文字输入 + 操作按钮。
+                        .child(
+                            Element::row()
+                                .spacing(8)
+                                .child(Element::label("文字：").fg_role(Role::TextMuted))
+                                .child(
+                                    Element::text_input(text, "输入文字标注后点击画布放置")
+                                        .width(300),
+                                )
+                                .child(Element::label_signal(status).fg_role(Role::TextMuted))
+                                .child(Element::flex_spacer())
+                                .child(Element::button("取消").outline().on_click({
+                                    let tx_cancel = tx.clone();
+                                    move |ctx| {
+                                        let _ = tx_cancel.send(AppMsg::EditorDone(false));
+                                        ctx.request_close();
+                                    }
+                                }))
+                                .child(Element::button("保存并复制").on_click({
+                                    let tx_done = tx.clone();
+                                    move |ctx| {
+                                        let _ = tx_done.send(AppMsg::EditorDone(true));
+                                        ctx.request_close();
+                                    }
+                                })),
+                        )
+                        .child(Element::button("钉在桌面").on_click({
+                            let d = d.clone();
+                            let tx_pin = tx.clone();
                             move |ctx| {
-                                let _ = tx_cancel.send(AppMsg::EditorDone(false));
-                                ctx.request_close();
-                            }
-                        }))
-                        .child(Element::button("保存并复制").on_click({
-                            let tx_done = tx.clone();
-                            move |ctx| {
-                                let _ = tx_done.send(AppMsg::EditorDone(true));
+                                let img = d.borrow().render();
+                                let _ = tx_pin.send(AppMsg::PinImage(img, placement));
                                 ctx.request_close();
                             }
                         })),
                 )
-                .child(Element::leaf().fill().weight(1.0).widget(EditorCanvas {
-                    doc: d.clone(),
-                    tool: t.clone(),
-                    color: col,
-                    width: pw.clone(),
-                    text,
-                    image: image.clone(),
-                    bounds: bounds.clone(),
-                    dragging: dragging.clone(),
-                    points: points.clone(),
-                    current: current.clone(),
-                }))
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotation_points_never_leave_the_original_image() {
+        let (w, h) = (100.0, 80.0);
+        assert_eq!(clamp_to_image((50.0, 40.0), 100, 80), (50.0, 40.0));
+        assert_eq!(clamp_to_image((-12.0, 40.0), 100, 80), (0.0, 40.0));
+        assert_eq!(clamp_to_image((50.0, 999.0), 100, 80), (50.0, h));
+        assert_eq!(clamp_to_image((w + 1.0, -1.0), 100, 80), (w, 0.0));
+    }
 }

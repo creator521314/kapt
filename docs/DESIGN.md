@@ -81,6 +81,7 @@ flowchart TB
 | 截图 | `src/capture.rs` | 封装 xcap：枚举显示器 / 窗口、全屏、区域、窗口截图，返回 `RgbaImage` |
 | 覆盖层 | `src/overlay.rs` | 自定义 `Widget`：绘制静态屏摄底图、遮罩、选区、尺寸提示；处理指针事件 |
 | 标注 | `src/editor.rs` | 标注文档模型、工具状态机、画布绘制、工具条 UI |
+| 贴图 | `src/pin.rs` | 无边框 / 不占任务栏的桌面贴图窗口，可拖动、可关闭 |
 | 导出 | `src/exporter.rs` | 图片格式编码、文件名生成、保存到目录 |
 | 剪贴板 | `src/clipboard.rs` | 图片写入剪贴板，双后端回退 |
 | 录制 | `src/recorder.rs` | 启动 / 停止录制，消费 `Frame`，写 GIF 或交给视频编码 |
@@ -112,6 +113,8 @@ WindUI 0.39 的窗口层目前只在 Linux frameless 路径上利用 ARGB visual
 
 - `Monitor::all()` 返回每块屏幕的 `x/y/width/height/scale_factor`；取并集得到虚拟桌面矩形。
 - 覆盖层窗口按**逻辑像素**创建：`logical_w = physical_w / scale`；选区坐标同理。
+- 覆盖层显式 `position(min_x, min_y)` 落在虚拟桌面原点，否则副屏位于主屏左侧 / 上方时，窗口内逻辑坐标与屏幕原点错位，后续窗口定位会偏。
+- `VirtualScreen::native_position()` 把覆盖层逻辑坐标换回 `Window::position()` 的平台口径：Windows / X11 用物理像素（乘缩放），macOS 用点（xcap 与 WindUI 均为点，不再乘）。
 - 裁剪时统一回到**物理像素**：`phys = logical * scale`，并 clamp 到对应显示器边界。
 - Wayland 下无法保证窗口跨屏绝对定位，退化为「主屏全屏覆盖层 + 按屏切换」；设计中保留 `Placement::Fullscreen` 与 `Placement::Absolute` 两种策略。
 
@@ -128,6 +131,8 @@ stateDiagram-v2
     Overlay --> Cropping: 松开左键 / 双击窗口
     Cropping --> Editor: 得到 RgbaImage
     Editor --> Exporting: 保存 / 复制
+    Editor --> Pinning: 钉在桌面
+    Pinning --> Idle: 贴图窗口关闭
     Editor --> Idle: 取消
     Exporting --> Idle: 完成并 Toast
     Idle --> Recording: 录制热键
@@ -166,7 +171,21 @@ pub struct Document {
 - 录制期间托盘图标切换为「录制中」，并再次按热键停止。
 - 平台限制：macOS / Linux 窗口录屏仍为 WIP，首版录制仅支持**屏幕 / 区域**；Windows 支持窗口录制。
 
-### 4.6 配置格式
+### 4.6 PixPin 风格窗口行为
+
+截图完成后，界面按以下规则呈现（对应 `editor.rs` / `pin.rs`）：
+
+| 行为 | 实现 |
+| --- | --- |
+| 标注窗口没有普通标题栏 | `Window::frameless(true)`；顶部加一条 `Element::window_drag()` 自绘拖动条，含标题与关闭按钮，兼顾可移动 / 可关闭 |
+| 工具栏在图片下方 | 布局顺序改为「拖动条 → 画布（`weight(1.0)`）→ 工具行 → 文字与操作行 → 钉在桌面」 |
+| 批注不能超出原图 | `EditorCanvas::to_image()` 对所有指针坐标做 `clamp_to_image()`，越界拖动只沿图片边缘继续画；`document::render()` 的逐像素绘制本身也会丢弃越界像素 |
+| 窗口停留在框选位置 | `AppMsg::CaptureRegion(Selection)` 把 `Selection` 一起带到 `open_editor()`，用 `native_position()` 换算后传给 `Window::position()`；全屏 / 窗口截图没有选区，仍用平台默认摆放 |
+| 截图钉在桌面 | 标注窗口的「钉在桌面」按钮把 `Document::render()` 结果发给 `AppMsg::PinImage`，`pin.rs` 建一个 `frameless + skip_taskbar + position` 的贴图窗口，沿用标注窗口的位置 |
+
+为让每次新截图都按新的选区定位，标注窗口不再使用 `.single("editor")` 复用旧窗口（复用会丢弃新请求的位置，且控件树仍持有旧文档）。贴图窗口不提供始终置顶：WindUI 0.39 没有公开的窗口层级 API，`skip_taskbar` 只能保证不占任务栏。
+
+### 4.7 配置格式
 
 路径：`~/.config/kapt/config.toml`（Windows 为 `%APPDATA%\creator521314\kapt\config\config.toml`，macOS 为 `~/Library/Application Support/kapt/config.toml`）。
 

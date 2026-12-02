@@ -62,6 +62,29 @@ impl VirtualScreen {
     pub fn logical_size(&self) -> (i32, i32) {
         (self.logical_width(), self.logical_height())
     }
+
+    /// 覆盖层逻辑坐标 → `Window::position` 需要的平台原生屏幕坐标。
+    ///
+    /// 覆盖层铺满整个虚拟桌面，窗口内坐标与逻辑桌面坐标一一对应。xcap 在
+    /// Windows / X11 上返回物理像素，在 macOS 上返回点；WindUI 的 `position`
+    /// 前两者收物理像素、macOS 收点，因此两边口径天然一致，只需在
+    /// Windows / X11 上乘一次缩放。
+    pub fn native_position(&self, logical_x: f32, logical_y: f32) -> (i32, i32) {
+        #[cfg(target_os = "macos")]
+        {
+            (
+                (self.min_x as f32 + logical_x).round() as i32,
+                (self.min_y as f32 + logical_y).round() as i32,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            (
+                (self.min_x as f32 + logical_x * self.scale).round() as i32,
+                (self.min_y as f32 + logical_y * self.scale).round() as i32,
+            )
+        }
+    }
 }
 
 /// 单块显示器的位置与缩放信息。
@@ -102,5 +125,22 @@ mod tests {
         assert_eq!(screen.logical_size(), (1920, 540));
         assert_eq!(screen.to_logical_x(-1920), 0.0);
         assert_eq!(screen.to_logical_x(0), 960.0);
+    }
+
+    #[test]
+    fn native_position_follows_platform_units() {
+        let screen = VirtualScreen {
+            min_x: -1920,
+            min_y: 0,
+            width: 3840,
+            height: 1080,
+            scale: 2.0,
+        };
+        // 逻辑 (100, 50) 落在副屏：Windows/X11 换算成物理像素，macOS 保持点。
+        let (x, y) = screen.native_position(100.0, 50.0);
+        #[cfg(target_os = "macos")]
+        assert_eq!((x, y), (-1820, 50));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!((x, y), (-1720, 100));
     }
 }

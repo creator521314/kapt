@@ -7,6 +7,7 @@ mod error;
 mod exporter;
 mod geometry;
 mod overlay;
+mod pin;
 mod recorder;
 mod tray;
 
@@ -38,6 +39,8 @@ pub(crate) enum AppMsg {
     CaptureWindow(usize),
     ToggleRecording,
     EditorDone(bool),
+    /// 把已标注（或原始）的图片钉到桌面；第二个参数是平台的原生屏幕坐标。
+    PinImage(RgbaImage, Option<(i32, i32)>),
     Cancelled,
     Quit,
 }
@@ -288,8 +291,9 @@ fn handle_message(
                 ctx.toast_err("没有可用的屏幕快照");
                 return;
             };
+            let placement = Some(shot.screen.native_position(sel.x, sel.y));
             match shot.crop_logical(sel.x, sel.y, sel.w, sel.h) {
-                Ok(img) => open_editor(ctx, img, state, tx),
+                Ok(img) => open_editor(ctx, img, state, tx, placement),
                 Err(err) => ctx.toast_err(format!("区域裁剪失败: {err}")),
             }
         }
@@ -304,7 +308,7 @@ fn handle_message(
                 None => capture::capture_primary(),
             };
             match img {
-                Ok(img) => open_editor(ctx, img, state, tx),
+                Ok(img) => open_editor(ctx, img, state, tx, None),
                 Err(err) => ctx.toast_err(format!("全屏截图失败: {err}")),
             }
         }
@@ -315,7 +319,7 @@ fn handle_message(
                 return;
             };
             match capture::capture_window(&window) {
-                Ok(img) => open_editor(ctx, img, state, tx),
+                Ok(img) => open_editor(ctx, img, state, tx, None),
                 Err(err) => ctx.toast_err(format!("窗口截图失败: {err}")),
             }
         }
@@ -342,6 +346,10 @@ fn handle_message(
                 Err(err) => ctx.toast_err(format!("保存失败: {err}")),
             }
         }
+        AppMsg::PinImage(img, placement) => match pin::pin_window(img, placement) {
+            Ok(req) => ctx.open_window(req),
+            Err(err) => ctx.toast_err(format!("贴图失败: {err}")),
+        },
         AppMsg::Cancelled => {}
         AppMsg::Quit => {
             if let Some(handle) = quit.borrow().as_ref() {
@@ -351,12 +359,18 @@ fn handle_message(
     }
 }
 
-fn open_editor(ctx: &mut EventCtx, img: RgbaImage, state: &Rc<AppState>, tx: &Sender<AppMsg>) {
+fn open_editor(
+    ctx: &mut EventCtx,
+    img: RgbaImage,
+    state: &Rc<AppState>,
+    tx: &Sender<AppMsg>,
+    placement: Option<(i32, i32)>,
+) {
     let doc = Document::new(img);
     *state.doc.borrow_mut() = Some(doc.clone());
     let text = state.text;
     let status = state.status;
-    match editor::editor_window(doc, text, status, tx.clone()) {
+    match editor::editor_window(doc, text, status, tx.clone(), placement) {
         Ok(req) => ctx.open_window(req),
         Err(err) => ctx.toast_err(format!("标注窗口创建失败: {err}")),
     }

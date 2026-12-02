@@ -340,8 +340,12 @@ pub fn overlay_window(
     let last_dirty = Rc::new(RefCell::new(Rect::new(0, 0, 0, 0)));
 
     let (w, h) = shot.screen.logical_size();
+    // 显式落在虚拟桌面原点：选区坐标才能与 native_position() 的换算一致，
+    // 副屏位于主屏左侧/上方（坐标为负）时也不会错位。
+    let (origin_x, origin_y) = (shot.screen.min_x, shot.screen.min_y);
     Ok(Window::new("kapt — 框选截图", w, h)
         .single("overlay")
+        .position(origin_x, origin_y)
         .frameless(true)
         .skip_taskbar(true)
         .resizable(false)
