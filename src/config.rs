@@ -53,9 +53,12 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             hotkeys: HotkeyConfig {
-                capture: "Ctrl+Alt+S".into(),
-                record: "Ctrl+Alt+R".into(),
-                fullscreen: "Ctrl+Alt+F".into(),
+                // 使用功能键作默认：Windows 上 Ctrl+Alt+字母 会被 AltGr/输入法占用，
+                // RegisterHotKey 失败又是静默的，表现为「快捷键完全没反应」。
+                // 功能键不与 AltGr/输入法冲突，全局注册成功率最高。
+                capture: "F9".into(),
+                record: "F8".into(),
+                fullscreen: "F10".into(),
             },
             output: OutputConfig {
                 dir: "~/Pictures/kapt".into(),
@@ -139,7 +142,14 @@ pub fn parse_hotkey(input: &str) -> Result<Hotkey> {
             "shift" => shift = true,
             "meta" | "win" | "cmd" | "command" => meta = true,
             _ => {
-                if let Some(num) = p.strip_prefix('F').or_else(|| p.strip_prefix('f')) {
+                // 仅当 F/f 后紧跟数字时才当功能键（F1..F12），否则按普通字母键处理。
+                // 旧实现把单独的 "F" 当功能键前缀，解析空串失败，导致 Ctrl+Alt+F
+                // 回退成 Ctrl+Alt+S，与截图热键冲突而静默注册失败。
+                let upper = p.to_ascii_uppercase();
+                if let Some(num) = upper.strip_prefix('F')
+                    && !num.is_empty()
+                    && num.chars().all(|c| c.is_ascii_digit())
+                {
                     let n: u8 = num
                         .parse()
                         .map_err(|_| KaptError::Config(format!("无效的功能键: {p}")))?;
@@ -178,5 +188,16 @@ mod tests {
         assert!(parse_hotkey("F12").is_ok());
         assert!(parse_hotkey("Win+Shift+A").is_ok());
         assert!(parse_hotkey("+").is_err());
+    }
+
+    #[test]
+    fn single_f_is_a_letter_not_a_function_key_prefix() {
+        // 回归：Ctrl+Alt+F 的 "F" 必须解析为字母键 F，而非触发空功能键解析失败。
+        // 否则会回退成 Ctrl+Alt+S，与截图热键冲突而被系统静默拒绝注册。
+        let hk = parse_hotkey("Ctrl+Alt+F").expect("Ctrl+Alt+F 应可解析");
+        assert_eq!(hk.key, Key::Char('F'));
+        assert!(hk.mods.ctrl && hk.mods.alt);
+        let f12 = parse_hotkey("F12").expect("F12 应可解析");
+        assert_eq!(f12.key, Key::F(12));
     }
 }

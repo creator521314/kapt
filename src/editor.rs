@@ -2,10 +2,12 @@ use std::{cell::RefCell, rc::Rc};
 
 use windui::{
     core::{EventCtx, Widget},
-    event::{Event, MouseButton, PointerKind},
+    event::{Event, Key, MouseButton, PointerKind},
     geometry::{Color, Rect, Size},
     prelude::{Sender, *},
     render::{Canvas, Image, Paint},
+    spec::Align,
+    style::{Role, Shadow},
     text::TextStyle,
 };
 
@@ -14,20 +16,35 @@ use crate::{
     document::{Document, Rgba8, Shape},
 };
 
+/// 标注工具。顺序与工具栏图标一一对应。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Pen,
     Rect,
+    Ellipse,
+    Line,
     Arrow,
     Text,
     Blur,
 }
 
 impl Tool {
+    pub const ALL: [Tool; 7] = [
+        Tool::Pen,
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Line,
+        Tool::Arrow,
+        Tool::Text,
+        Tool::Blur,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Tool::Pen => "画笔",
             Tool::Rect => "矩形",
+            Tool::Ellipse => "椭圆",
+            Tool::Line => "直线",
             Tool::Arrow => "箭头",
             Tool::Text => "文字",
             Tool::Blur => "马赛克",
@@ -35,10 +52,30 @@ impl Tool {
     }
 }
 
+/// 画笔/形状线宽档位。
+const WIDTHS: [f32; 3] = [2.0, 4.0, 8.0];
+
+/// PixPin 风格预设色板。
+const PALETTE: [Color; 8] = [
+    Color::rgb(230, 55, 55),   // 红
+    Color::rgb(245, 140, 40),  // 橙
+    Color::rgb(245, 205, 55),  // 黄
+    Color::rgb(60, 190, 110),  // 绿
+    Color::rgb(55, 145, 240),  // 蓝
+    Color::rgb(145, 95, 230),  // 紫
+    Color::rgb(30, 30, 34),    // 黑
+    Color::rgb(250, 250, 252), // 白
+];
+
+fn color_to_rgba8(c: Color) -> Rgba8 {
+    [c.r, c.g, c.b, c.a]
+}
+
 struct EditorCanvas {
     doc: Rc<RefCell<Document>>,
     tool: Rc<RefCell<Tool>>,
-    color: Rc<RefCell<Rgba8>>,
+    color: Signal<Color>,
+    width: Rc<RefCell<f32>>,
     text: Signal<String>,
     image: Image,
     bounds: Rc<RefCell<Rect>>,
@@ -83,35 +120,56 @@ impl EditorCanvas {
     }
 
     fn paint_shape(&self, canvas: &mut dyn Canvas, bounds: Rect, shape: &Shape) {
-        let c = match shape {
-            Shape::Pen { color, .. }
-            | Shape::Rect { color, .. }
-            | Shape::Arrow { color, .. }
-            | Shape::Text { color, .. } => Color::rgba(color[0], color[1], color[2], color[3]),
-            Shape::Blur { .. } => Color::rgba(90, 90, 90, 180),
+        let (c, width) = match shape {
+            Shape::Pen { color, width, .. }
+            | Shape::Rect { color, width, .. }
+            | Shape::Ellipse { color, width, .. }
+            | Shape::Line { color, width, .. }
+            | Shape::Arrow { color, width, .. } => {
+                (Color::rgba(color[0], color[1], color[2], color[3]), *width)
+            }
+            Shape::Text { color, .. } => (Color::rgba(color[0], color[1], color[2], color[3]), 1.0),
+            Shape::Blur { .. } => (Color::rgba(90, 90, 90, 180), 1.0),
         };
         let paint = Paint::fill(c);
         match shape {
-            Shape::Pen { points, width, .. } => {
+            Shape::Pen { points, .. } => {
                 for pair in points.windows(2) {
                     let a = self.to_canvas(bounds, pair[0]);
                     let b = self.to_canvas(bounds, pair[1]);
-                    canvas.draw_line(a.0, a.1, b.0, b.1, *width, &paint);
+                    canvas.draw_line(a.0, a.1, b.0, b.1, width, &paint);
                 }
             }
-            Shape::Rect {
-                x, y, w, h, width, ..
-            } => {
+            Shape::Rect { x, y, w, h, .. } => {
                 let a = self.to_canvas(bounds, (*x, *y));
                 let b = self.to_canvas(bounds, (x + w, y + h));
-                canvas.stroke_round_rect(a.0, a.1, b.0 - a.0, b.1 - a.1, 0.0, *width, &paint);
+                canvas.stroke_round_rect(a.0, a.1, b.0 - a.0, b.1 - a.1, 0.0, width, &paint);
             }
-            Shape::Arrow {
-                from, to, width, ..
-            } => {
+            Shape::Ellipse { x, y, w, h, .. } => {
+                let a = self.to_canvas(bounds, (*x, *y));
+                let b = self.to_canvas(bounds, (x + w, y + h));
+                // Canvas 没有原生椭圆描边，用折线近似（96 段，视觉上足够平滑）。
+                let rx = (b.0 - a.0).abs() / 2.0;
+                let ry = (b.1 - a.1).abs() / 2.0;
+                let (cx, cy) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                let steps = 96;
+                let mut prev = (cx + rx, cy);
+                for i in 1..=steps {
+                    let t = std::f32::consts::TAU * i as f32 / steps as f32;
+                    let p = (cx + rx * t.cos(), cy + ry * t.sin());
+                    canvas.draw_line(prev.0, prev.1, p.0, p.1, width, &paint);
+                    prev = p;
+                }
+            }
+            Shape::Line { from, to, .. } => {
                 let a = self.to_canvas(bounds, *from);
                 let b = self.to_canvas(bounds, *to);
-                canvas.draw_line(a.0, a.1, b.0, b.1, *width, &paint);
+                canvas.draw_line(a.0, a.1, b.0, b.1, width, &paint);
+            }
+            Shape::Arrow { from, to, .. } => {
+                let a = self.to_canvas(bounds, *from);
+                let b = self.to_canvas(bounds, *to);
+                canvas.draw_line(a.0, a.1, b.0, b.1, width, &paint);
                 let angle = (b.1 - a.1).atan2(b.0 - a.0);
                 let head = 12.0;
                 for d in [-0.42_f32, 0.42_f32] {
@@ -121,7 +179,7 @@ impl EditorCanvas {
                         b.1,
                         b.0 + t.cos() * head,
                         b.1 + t.sin() * head,
-                        *width,
+                        width,
                         &paint,
                     );
                 }
@@ -145,33 +203,50 @@ impl EditorCanvas {
         let tool = *self.tool.borrow();
         let points = self.points.borrow().clone();
         let cur = *self.current.borrow();
-        let color = *self.color.borrow();
+        let color = color_to_rgba8(self.color.get());
+        let width = *self.width.borrow();
         let first = *points.first()?;
         match tool {
             Tool::Pen => Some(Shape::Pen {
                 points,
                 color,
-                width: 3.0,
+                width,
             }),
             Tool::Rect => {
                 let x = first.0.min(cur.0);
                 let y = first.1.min(cur.1);
-                let w = (cur.0 - first.0).abs();
-                let h = (cur.1 - first.1).abs();
                 Some(Shape::Rect {
                     x,
                     y,
-                    w,
-                    h,
+                    w: (cur.0 - first.0).abs(),
+                    h: (cur.1 - first.1).abs(),
                     color,
-                    width: 3.0,
+                    width,
                 })
             }
+            Tool::Ellipse => {
+                let x = first.0.min(cur.0);
+                let y = first.1.min(cur.1);
+                Some(Shape::Ellipse {
+                    x,
+                    y,
+                    w: (cur.0 - first.0).abs(),
+                    h: (cur.1 - first.1).abs(),
+                    color,
+                    width,
+                })
+            }
+            Tool::Line => Some(Shape::Line {
+                from: first,
+                to: cur,
+                color,
+                width,
+            }),
             Tool::Arrow => Some(Shape::Arrow {
                 from: first,
                 to: cur,
                 color,
-                width: 3.0,
+                width,
             }),
             Tool::Text => Some(Shape::Text {
                 x: first.0,
@@ -183,13 +258,11 @@ impl EditorCanvas {
             Tool::Blur => {
                 let x = first.0.min(cur.0);
                 let y = first.1.min(cur.1);
-                let w = (cur.0 - first.0).abs();
-                let h = (cur.1 - first.1).abs();
                 Some(Shape::Blur {
                     x,
                     y,
-                    w,
-                    h,
+                    w: (cur.0 - first.0).abs(),
+                    h: (cur.1 - first.1).abs(),
                     block: 12,
                 })
             }
@@ -218,7 +291,7 @@ impl Widget for EditorCanvas {
     ) {
         *self.bounds.borrow_mut() = bounds;
         let r = self.image_rect(bounds);
-        canvas.draw_image(&self.image, r, Fit::Fill, 0.0, 1.0);
+        canvas.draw_image(&self.image, r, Fit::Contain, 0.0, 1.0);
         for shape in self.doc.borrow().shapes.iter() {
             self.paint_shape(canvas, bounds, shape);
         }
@@ -270,55 +343,156 @@ impl Widget for EditorCanvas {
     }
 }
 
-/// 构造标注窗口请求。
+/// 构造标注窗口请求（PixPin 风格浮动工具栏）。
 pub fn editor_window(
     doc: Document,
     text: Signal<String>,
     status: Signal<String>,
     tx: Sender<AppMsg>,
 ) -> crate::error::Result<WindowRequest> {
-    let width = doc.image.width().clamp(640, 1400) as i32;
-    let height = doc.image.height().clamp(480, 900) as i32 + 92;
+    let width = doc.image.width().clamp(720, 1500) as i32;
+    let height = doc.image.height().clamp(520, 940) as i32 + 130;
     let image = Image::from_rgba(doc.image.width(), doc.image.height(), doc.image.as_raw())?;
+
     let doc = Rc::new(RefCell::new(doc));
+    let tool_idx = signal(0usize);
     let tool = Rc::new(RefCell::new(Tool::Pen));
-    let color = Rc::new(RefCell::new([220_u8, 53_u8, 53_u8, 230_u8]));
+    let color = signal(PALETTE[4]);
+    let width_idx = signal(1usize);
+    let pen_width = Rc::new(RefCell::new(WIDTHS[1]));
     let bounds = Rc::new(RefCell::new(Rect::new(0, 0, 0, 0)));
     let dragging = Rc::new(RefCell::new(false));
     let points = Rc::new(RefCell::new(Vec::new()));
     let current = Rc::new(RefCell::new((0.0_f32, 0.0_f32)));
 
+    // 供窗口级快捷键使用（Ctrl+Z/Y/S）：与工具栏按钮共享同一份文档。
+    let shortcut_doc = doc.clone();
+    let shortcut_status = status;
+    let shortcut_tx = tx.clone();
+
     Ok(Window::new("kapt — 标注", width, height)
         .single("editor")
+        .on_shortcut(move |ctx, ev| {
+            if !ev.pressed || !ev.ctrl {
+                return false;
+            }
+            match ev.key {
+                Key::Char('Z') | Key::Char('z') => {
+                    if ev.shift {
+                        if shortcut_doc.borrow_mut().redo() {
+                            shortcut_status.set("已重做".into());
+                        }
+                    } else if shortcut_doc.borrow_mut().undo() {
+                        shortcut_status.set("已撤销".into());
+                    }
+                    true
+                }
+                Key::Char('Y') | Key::Char('y') => {
+                    if shortcut_doc.borrow_mut().redo() {
+                        shortcut_status.set("已重做".into());
+                    }
+                    true
+                }
+                Key::Char('S') | Key::Char('s') => {
+                    let _ = shortcut_tx.send(AppMsg::EditorDone(true));
+                    ctx.request_close();
+                    true
+                }
+                _ => false,
+            }
+        })
         .content(move || {
             let d = doc.clone();
             let t = tool.clone();
-            let c = color.clone();
+            let ti = tool_idx;
+            let col = color;
+            let wi = width_idx;
+            let pw = pen_width.clone();
             let s = status;
-            let tx_done = tx.clone();
 
-            let tool_buttons = |name: &'static str, which: Tool| {
+            // 工具图标按钮：选中态用强调色底高亮（bg_when 读 tool_idx 信号）。
+            let tool_button = |glyph: &'static str, idx: usize, tip: &'static str| {
                 let t = t.clone();
-                Element::button(name).on_click(move |ctx| {
-                    *t.borrow_mut() = which;
-                    s.set(format!("当前工具：{}", which.label()));
-                    ctx.mark_dirty_all();
-                })
+                Element::icon_button(glyph)
+                    .tooltip(tip)
+                    .bg_when(move || {
+                        let a = windui::theme::current().palette.accent;
+                        if ti.get() == idx {
+                            Color::rgba(a.r, a.g, a.b, 70)
+                        } else {
+                            Color::TRANSPARENT
+                        }
+                    })
+                    .on_click(move |ctx| {
+                        *t.borrow_mut() = Tool::ALL[idx];
+                        ti.set(idx);
+                        s.set(format!("当前工具：{}", Tool::ALL[idx].label()));
+                        ctx.mark_dirty_all();
+                    })
+            };
+
+            // 预设色板小方块：点击即设为当前颜色。
+            let swatch_button = |c: Color| {
+                Element::button("  ")
+                    .tooltip(format!("颜色 #{:02X}{:02X}{:02X}", c.r, c.g, c.b))
+                    .bg(c)
+                    .height(20)
+                    .width(20)
+                    .on_click(move |ctx| {
+                        col.set(c);
+                        ctx.mark_dirty_all();
+                    })
             };
 
             Element::col()
                 .fill()
-                .spacing(8)
-                .padding(10)
+                .spacing(10)
+                .padding(14)
+                // 浮动工具栏：Surface 底 + 圆角 + 轻投影。
                 .child(
                     Element::row()
-                        .spacing(6)
-                        .child(tool_buttons("画笔", Tool::Pen))
-                        .child(tool_buttons("矩形", Tool::Rect))
-                        .child(tool_buttons("箭头", Tool::Arrow))
-                        .child(tool_buttons("文字", Tool::Text))
-                        .child(tool_buttons("马赛克", Tool::Blur))
-                        .child(Element::button("撤销").on_click({
+                        .spacing(4)
+                        .padding_xy(10, 8)
+                        .bg_role(Role::SurfaceAlt)
+                        .corner(12.0)
+                        .shadow(Shadow::new(0.0, 2.0, 10.0, Color::rgba(0, 0, 0, 60)))
+                        .child(tool_button("✎", 0, "画笔  ✎"))
+                        .child(tool_button("▭", 1, "矩形  ▭"))
+                        .child(tool_button("◯", 2, "椭圆  ◯"))
+                        .child(tool_button("╱", 3, "直线  ╱"))
+                        .child(tool_button("↗", 4, "箭头  ↗"))
+                        .child(tool_button("T", 5, "文字  T"))
+                        .child(tool_button("▦", 6, "马赛克  ▦"))
+                        .child(Element::divider().margin_xy(6, 2))
+                        // 颜色色块（可展开完整取色面板）。
+                        .child(Element::color_picker_opts(
+                            col,
+                            ColorPickerOpts::default()
+                                .alpha(false)
+                                .hex(false)
+                                .trigger_text(false),
+                        ))
+                        .child(Element::divider().margin_xy(6, 2))
+                        .child(swatch_button(PALETTE[0]))
+                        .child(swatch_button(PALETTE[1]))
+                        .child(swatch_button(PALETTE[2]))
+                        .child(swatch_button(PALETTE[3]))
+                        .child(swatch_button(PALETTE[4]))
+                        .child(swatch_button(PALETTE[5]))
+                        .child(swatch_button(PALETTE[6]))
+                        .child(swatch_button(PALETTE[7]))
+                        .child(Element::divider().margin_xy(6, 2))
+                        // 线宽选择。
+                        .child(
+                            Element::segmented(vec!["细", "中", "粗"], wi).on_segment_change({
+                                let pw = pw.clone();
+                                move |_ctx, idx| {
+                                    *pw.borrow_mut() = WIDTHS[idx.min(WIDTHS.len() - 1)];
+                                }
+                            }),
+                        )
+                        .child(Element::divider().margin_xy(6, 2))
+                        .child(Element::icon_button("↶").tooltip("撤销  Ctrl+Z").on_click({
                             let d = d.clone();
                             move |ctx| {
                                 if d.borrow_mut().undo() {
@@ -327,7 +501,7 @@ pub fn editor_window(
                                 }
                             }
                         }))
-                        .child(Element::button("重做").on_click({
+                        .child(Element::icon_button("↷").tooltip("重做  Ctrl+Y").on_click({
                             let d = d.clone();
                             move |ctx| {
                                 if d.borrow_mut().redo() {
@@ -337,19 +511,25 @@ pub fn editor_window(
                             }
                         })),
                 )
+                // 第二行：文字输入 + 操作按钮。
                 .child(
                     Element::row()
-                        .spacing(6)
-                        .child(Element::text_input(text, "输入文字标注").width(240))
-                        .child(Element::label_signal(status))
-                        .child(Element::button("保存").on_click(move |ctx| {
-                            let _ = tx_done.send(AppMsg::EditorDone(true));
-                            ctx.request_close();
-                        }))
-                        .child(Element::button("取消").on_click({
+                        .spacing(8)
+                        .child(Element::label("文字：").fg_role(Role::TextMuted))
+                        .child(Element::text_input(text, "输入文字标注后点击画布放置").width(300))
+                        .child(Element::label_signal(status).fg_role(Role::TextMuted))
+                        .child(Element::flex_spacer())
+                        .child(Element::button("取消").outline().on_click({
                             let tx_cancel = tx.clone();
                             move |ctx| {
                                 let _ = tx_cancel.send(AppMsg::EditorDone(false));
+                                ctx.request_close();
+                            }
+                        }))
+                        .child(Element::button("保存并复制").on_click({
+                            let tx_done = tx.clone();
+                            move |ctx| {
+                                let _ = tx_done.send(AppMsg::EditorDone(true));
                                 ctx.request_close();
                             }
                         })),
@@ -357,7 +537,8 @@ pub fn editor_window(
                 .child(Element::leaf().fill().weight(1.0).widget(EditorCanvas {
                     doc: d.clone(),
                     tool: t.clone(),
-                    color: c.clone(),
+                    color: col,
+                    width: pw.clone(),
                     text,
                     image: image.clone(),
                     bounds: bounds.clone(),

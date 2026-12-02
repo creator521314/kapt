@@ -14,7 +14,7 @@
 ## 特性 / Features
 
 - **全局热键唤起全屏覆盖层**：拖拽框选、双击全屏、点选窗口，交互对齐主流截图工具。
-- **截图后标注**：画笔、矩形、箭头、文字、马赛克，支持撤销 / 重做，原图永不破坏。
+- **截图后标注**：PixPin 风格浮动工具栏，画笔、矩形、椭圆、直线、箭头、文字、马赛克，预设色板 + 取色器 + 线宽切换，支持撤销 / 重做（Ctrl+Z / Ctrl+Y），原图永不破坏。
 - **跨平台**：Windows / macOS / Linux（X11 与 Wayland）一套代码。
 - **剪贴板与保存**：PNG / JPEG / WebP 自动落盘 + 一键复制，文件名带时间戳。
 - **录屏 / GIF**：基于 XCap `VideoRecorder`，GIF 纯 Rust 编码，MP4 走可选 ffmpeg 管道。
@@ -28,7 +28,7 @@ git clone https://github.com/creator521314/kapt.git
 cd kapt
 cargo build --release
 
-# 启动后常驻托盘，按 Ctrl+Alt+S 开始截图
+# 启动后常驻托盘，按 F9 开始截图
 ./target/release/kapt
 ```
 
@@ -58,11 +58,18 @@ Wayland 下窗口截图受桌面门户能力限制，优先使用屏幕 / 区域
 
 | 操作 | 热键 |
 | --- | --- |
-| 唤起框选截图 | `Ctrl+Alt+S` |
-| 全屏截图 | `Ctrl+Alt+F` |
-| 开始 / 停止录制 | `Ctrl+Alt+R` |
+| 唤起框选截图 | `F9` |
+| 全屏截图 | `F10` |
+| 开始 / 停止录制 | `F8` |
+| 标注窗口：撤销 / 重做 / 保存 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+S` |
 
-配置位于 `~/.config/kapt/config.toml`（Windows 为 `%APPDATA%\kapt\config.toml`），可直接编辑；完整字段见 [`docs/DESIGN.md`](./docs/DESIGN.md)。
+> **为什么默认用功能键？** Windows 上 `Ctrl+Alt+字母` 组合经常被 AltGr / 输入法 / 显卡驱动占用，
+> 而系统的 `RegisterHotKey` 对冲突组合是**静默失败**的——表现就是「按了完全没反应」。
+> 功能键（F8/F9/F10）几乎不与系统冲突，注册成功率最高。若你的热键仍无效，
+> 用 `RUST_LOG=info kapt` 启动可看到实际注册的组合与配置文件路径。
+
+配置位于 `~/.config/kapt/config.toml`（Windows 为 `%APPDATA%\creator521314\kapt\config\config.toml`），
+可直接编辑热键，例如 `capture = "Ctrl+Shift+S"`；完整字段见 [`docs/DESIGN.md`](./docs/DESIGN.md)。
 
 ## 架构 / Architecture
 
@@ -83,7 +90,7 @@ kapt-core
 ## 路线图 / Roadmap
 
 - [x] 覆盖层区域 / 全屏 / 窗口截图
-- [x] 标注：画笔、矩形、箭头、文字、马赛克
+- [x] 标注：PixPin 风格工具栏、画笔、矩形、椭圆、直线、箭头、文字、马赛克、取色器
 - [x] 全局热键 + 系统托盘
 - [x] GIF 录制；MP4 通过 ffmpeg 管道
 - [ ] 延时截图、固定区域记忆

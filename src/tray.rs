@@ -23,7 +23,12 @@ fn icon_rgba() -> Vec<u8> {
     rgba
 }
 
-pub fn build_tray(tx: Sender<AppMsg>) -> Tray {
+pub fn build_tray(
+    tx: Sender<AppMsg>,
+    capture_hk: String,
+    full_hk: String,
+    record_hk: String,
+) -> Tray {
     let left = tx.clone();
     let capture = tx.clone();
     let full = tx.clone();
@@ -37,13 +42,13 @@ pub fn build_tray(tx: Sender<AppMsg>) -> Tray {
             let _ = left.send(AppMsg::StartCapture);
         })
         .menu(vec![
-            TrayMenuItem::item("框选截图  Ctrl+Alt+S", move |_ctx| {
+            TrayMenuItem::item(format!("框选截图  {capture_hk}"), move |_ctx| {
                 let _ = capture.send(AppMsg::StartCapture);
             }),
-            TrayMenuItem::item("全屏截图  Ctrl+Alt+F", move |_ctx| {
+            TrayMenuItem::item(format!("全屏截图  {full_hk}"), move |_ctx| {
                 let _ = full.send(AppMsg::CaptureFull);
             }),
-            TrayMenuItem::item("开始 / 停止录制  Ctrl+Alt+R", move |_ctx| {
+            TrayMenuItem::item(format!("开始 / 停止录制  {record_hk}"), move |_ctx| {
                 let _ = record.send(AppMsg::ToggleRecording);
             }),
             TrayMenuItem::separator(),

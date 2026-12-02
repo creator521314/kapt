@@ -20,6 +20,20 @@ pub enum Shape {
         color: Rgba8,
         width: f32,
     },
+    Ellipse {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: Rgba8,
+        width: f32,
+    },
+    Line {
+        from: (f32, f32),
+        to: (f32, f32),
+        color: Rgba8,
+        width: f32,
+    },
     Arrow {
         from: (f32, f32),
         to: (f32, f32),
@@ -109,6 +123,36 @@ impl Document {
                     draw_line(&mut out, (x2, *y), (x2, y2), *color, *width);
                     draw_line(&mut out, (x2, y2), (*x, y2), *color, *width);
                     draw_line(&mut out, (*x, y2), (*x, *y), *color, *width);
+                }
+                Shape::Ellipse {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    width,
+                } => {
+                    let (rx, ry) = ((*w / 2.0).abs(), (*h / 2.0).abs());
+                    let (cx, cy) = (*x + *w / 2.0, *y + *h / 2.0);
+                    if rx < 1.0 || ry < 1.0 {
+                        continue;
+                    }
+                    let steps = (std::f32::consts::TAU * rx.max(ry)).ceil() as i32;
+                    let mut prev = (cx + rx, cy);
+                    for i in 1..=steps {
+                        let t = std::f32::consts::TAU * i as f32 / steps as f32;
+                        let p = (cx + rx * t.cos(), cy + ry * t.sin());
+                        draw_line(&mut out, prev, p, *color, *width);
+                        prev = p;
+                    }
+                }
+                Shape::Line {
+                    from,
+                    to,
+                    color,
+                    width,
+                } => {
+                    draw_line(&mut out, *from, *to, *color, *width);
                 }
                 Shape::Arrow {
                     from,

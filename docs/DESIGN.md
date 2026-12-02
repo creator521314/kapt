@@ -102,6 +102,12 @@ WindUI 0.39 的窗口层目前只在 Linux frameless 路径上利用 ARGB visual
 
 好处：**完全不依赖窗口透明能力**，三端一致；截图所见即所得；代价是覆盖层显示的画面是触发瞬间的静态帧（与主流截图工具一致）。
 
+**框选性能优化**（针对 4K 屏拖拽卡顿）：
+
+- 拖拽时不再 `mark_dirty_all()` 整屏重绘，而是用 `mark_dirty_rect()` 只失效「上一帧选区 ∪ 当前选区」的外接矩形（含边框/尺寸提示的扩边）。WindUI 的图像绘制按脏区裁剪底图，避免每帧重画整张 RGBA 全屏图。
+- 窗口 hover 检测的 `pid()/x()/y()/width()/height()` 均为跨平台系统调用；在覆盖层构造时一次性把窗口几何缓存为逻辑坐标矩形，鼠标移动时只做数值比较。
+- 标注画布同理仍是整窗重绘（形状数量有限，开销可控）；后续可在形状很多时改为离屏缓存已提交图层。
+
 ### 4.2 多显示器与 DPI
 
 - `Monitor::all()` 返回每块屏幕的 `x/y/width/height/scale_factor`；取并集得到虚拟桌面矩形。
@@ -134,9 +140,11 @@ stateDiagram-v2
 pub enum Shape {
     Pen { points: Vec<(f32, f32)>, color: Rgba8, width: f32 },
     Rect { x: f32, y: f32, w: f32, h: f32, color: Rgba8, width: f32 },
+    Ellipse { x: f32, y: f32, w: f32, h: f32, color: Rgba8, width: f32 },
+    Line { from: (f32, f32), to: (f32, f32), color: Rgba8, width: f32 },
     Arrow { from: (f32, f32), to: (f32, f32), color: Rgba8, width: f32 },
     Text { x: f32, y: f32, text: String, color: Rgba8, size: f32 },
-    Blur { x: f32, y: f32, w: f32, h: f32, radius: u8 },
+    Blur { x: f32, y: f32, w: f32, h: f32, block: u32 },
 }
 
 pub struct Document {
@@ -160,12 +168,13 @@ pub struct Document {
 
 ### 4.6 配置格式
 
-路径：`~/.config/kapt/config.toml`（Windows 为 `%APPDATA%\kapt\config.toml`，macOS 为 `~/Library/Application Support/kapt/config.toml`）。
+路径：`~/.config/kapt/config.toml`（Windows 为 `%APPDATA%\creator521314\kapt\config\config.toml`，macOS 为 `~/Library/Application Support/kapt/config.toml`）。
 
 ```toml
 [hotkeys]
-capture = "Ctrl+Alt+S"
-record  = "Ctrl+Alt+R"
+capture    = "F9"       # 框选截图
+fullscreen = "F10"      # 全屏截图
+record     = "F8"       # 开始 / 停止录制
 
 [output]
 dir = "~/Pictures/kapt"
@@ -183,7 +192,12 @@ gif_max_width = 960
 format = "gif"          # gif | mp4
 ```
 
-修改配置后热键立即生效（通过 `HotkeyHandle::rebind`）。
+默认热键选用功能键（F8/F9/F10）而非 `Ctrl+Alt+字母`：Windows 上后者常被 AltGr / 输入法占用，
+且 `RegisterHotKey` 对冲突组合静默失败，用户只会看到「按了没反应」。热键解析见
+`parse_hotkey()`，其中单独的 `F` 必须识别为字母键而非功能键前缀（否则 `Ctrl+Alt+F`
+会回退成 `Ctrl+Alt+S` 造成冲突）。启动时以 info 日志打印实际注册的组合，便于排查。
+
+修改配置文件后需重启生效。
 
 ## 5. 跨平台适配与权限
 

@@ -9,6 +9,31 @@ use windui::{
     spec::Align,
     text::TextStyle,
 };
+
+/// 给脏矩形扩边，覆盖选区边框与尺寸提示的绘制宽度。
+const DIRTY_PAD: i32 = 8;
+
+/// 计算覆盖两次选区（含其遮罩条带）的最小脏矩形。
+///
+/// 遮罩是「选区之外整屏变暗」：选区从 A 移动到 B 时，真正发生颜色变化的只有
+/// A 与 B 的对称差区域，其外接矩形就是两个选区矩形并集后再向外扩一点（含边框
+/// 与尺寸提示）。用 `mark_dirty_rect` 只失效这一小块，WindUI 的图像绘制会按脏区
+/// 裁剪底图，避免每次鼠标移动都整屏重画（4K 下这是卡顿的主因）。
+fn union_dirty(a: Rect, b: Rect, bounds: Rect) -> Rect {
+    if a.w <= 0 || a.h <= 0 {
+        return b;
+    }
+    let x = a.x.min(b.x) - DIRTY_PAD;
+    let y = a.y.min(b.y) - DIRTY_PAD;
+    let r = (a.x + a.w).max(b.x + b.w) + DIRTY_PAD;
+    let bot = (a.y + a.h).max(b.y + b.h) + DIRTY_PAD;
+    // 裁剪到窗口内，避免脏区越界。
+    let x = x.max(bounds.x);
+    let y = y.max(bounds.y);
+    let r = r.min(bounds.x + bounds.w);
+    let bot = bot.min(bounds.y + bounds.h);
+    Rect::new(x, y, (r - x).max(0), (bot - y).max(0))
+}
 use xcap::Window as XWindow;
 
 use crate::{AppMsg, capture::DesktopShot, error::Result};
@@ -34,8 +59,6 @@ impl Selection {
 
 /// 覆盖层窗口内容：显示屏摄底图，拖出选区，或点选窗口。
 struct OverlayWidget {
-    shot: Rc<RefCell<Option<DesktopShot>>>,
-    windows: Rc<RefCell<Vec<XWindow>>>,
     image: Image,
     mask: Color,
     show_tip: bool,
@@ -43,6 +66,10 @@ struct OverlayWidget {
     current: Rc<RefCell<(f32, f32)>>,
     dragging: Rc<RefCell<bool>>,
     hover: Rc<RefCell<Option<usize>>>,
+    /// 缓存的窗口逻辑矩形（None 表示该窗口不可见/已关闭）。构造时算一次。
+    window_rects: Rc<RefCell<Vec<Option<Rect>>>>,
+    /// 上一帧发生视觉变化的区域（选区或窗口高亮），供下一帧做局部失效。
+    last_dirty: Rc<RefCell<Rect>>,
     tx: Sender<AppMsg>,
 }
 
@@ -60,23 +87,14 @@ impl OverlayWidget {
     }
 
     fn window_under(&self, x: f32, y: f32) -> Option<usize> {
-        let shot = self.shot.borrow();
-        let shot = shot.as_ref()?;
-        let list = self.windows.borrow();
-        let pid = std::process::id();
-        for (idx, win) in list.iter().enumerate() {
-            if win.pid().ok() == Some(pid) {
-                continue;
-            }
-            let (Ok(wx), Ok(wy), Ok(ww), Ok(wh)) = (win.x(), win.y(), win.width(), win.height())
-            else {
-                continue;
-            };
-            let lx = shot.screen.to_logical_x(wx);
-            let ly = shot.screen.to_logical_y(wy);
-            let lw = ww as f32 / shot.screen.scale;
-            let lh = wh as f32 / shot.screen.scale;
-            if x >= lx && y >= ly && x < lx + lw && y < ly + lh {
+        // 窗口矩形在构造覆盖层时一次性算好并缓存；鼠标移动时只做纯数值比较，
+        // 不再逐帧调用 xcap 的 pid()/x()/y()/width()/height()（这些是跨平台系统调用，
+        // 在窗口多的机器上每帧几十次调用是框选卡顿的另一主因）。
+        let rects = self.window_rects.borrow();
+        for (idx, r) in rects.iter().enumerate() {
+            let Some(r) = r else { continue };
+            let (rx, ry, rw, rh) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+            if x >= rx && y >= ry && x < rx + rw && y < ry + rh {
                 return Some(idx);
             }
         }
@@ -95,6 +113,17 @@ impl OverlayWidget {
             let _ = self.tx.send(AppMsg::CaptureRegion(sel));
         }
         ctx.request_close();
+    }
+
+    /// 把逻辑坐标下的选区转成用于失效的 Rect（相对窗口，含扩边）。
+    fn selection_rect(&self) -> Rect {
+        let sel = self.selection();
+        Rect::new(sel.x as i32, sel.y as i32, sel.w as i32, sel.h as i32)
+    }
+
+    /// 某个窗口索引在逻辑坐标下的矩形（读缓存，用于 hover 高亮失效）。
+    fn window_rect(&self, idx: usize) -> Option<Rect> {
+        self.window_rects.borrow().get(idx).copied().flatten()
     }
 }
 
@@ -127,16 +156,8 @@ impl Widget for OverlayWidget {
         let dragging = *self.dragging.borrow();
         if !dragging {
             if let Some(idx) = *self.hover.borrow()
-                && let Some(win) = self.windows.borrow().get(idx)
-                && let (Ok(x), Ok(y), Ok(w), Ok(h)) = (win.x(), win.y(), win.width(), win.height())
-                && let Some(shot) = self.shot.borrow().as_ref()
+                && let Some(Some(r)) = self.window_rects.borrow().get(idx)
             {
-                let r = Rect::new(
-                    shot.screen.to_logical_x(x).round() as i32,
-                    shot.screen.to_logical_y(y).round() as i32,
-                    (w as f32 / shot.screen.scale).round() as i32,
-                    (h as f32 / shot.screen.scale).round() as i32,
-                );
                 canvas.stroke_round_rect(
                     r.x as f32,
                     r.y as f32,
@@ -196,6 +217,9 @@ impl Widget for OverlayWidget {
         match ev {
             Event::Pointer(p) => {
                 let pos = (p.pos.x as f32, p.pos.y as f32);
+                // bounds 用 Pointer 事件的窗口尺寸不可得，这里从底层 widget 矩形取；
+                // 覆盖层是全屏窗口，graphic 根矩形即窗口客户区。
+                let bounds = ctx.bounds();
                 match p.kind {
                     PointerKind::Down if p.button == MouseButton::Left => {
                         if p.click_count >= 2 {
@@ -203,12 +227,18 @@ impl Widget for OverlayWidget {
                             ctx.request_close();
                             return true;
                         }
+                        let dirty = self.last_dirty.borrow();
+                        // 清除旧高亮区域（若有）。
+                        if !dirty.is_empty() {
+                            ctx.mark_dirty_rect(*dirty);
+                        }
+                        drop(dirty);
                         *self.anchor.borrow_mut() = pos;
                         *self.current.borrow_mut() = pos;
                         *self.dragging.borrow_mut() = true;
                         *self.hover.borrow_mut() = None;
+                        *self.last_dirty.borrow_mut() = Rect::new(0, 0, 0, 0);
                         ctx.capture();
-                        ctx.mark_dirty_all();
                         true
                     }
                     PointerKind::Down if p.button == MouseButton::Right => {
@@ -218,19 +248,37 @@ impl Widget for OverlayWidget {
                     }
                     PointerKind::Move => {
                         if *self.dragging.borrow() {
+                            // 只失效旧选区 ∪ 新选区，避免整屏重绘。
+                            let old = self.selection_rect();
                             *self.current.borrow_mut() = pos;
-                            ctx.mark_dirty_all();
+                            let new = self.selection_rect();
+                            let dirty = union_dirty(old, new, bounds);
+                            *self.last_dirty.borrow_mut() = dirty;
+                            ctx.mark_dirty_rect(dirty);
                         } else {
                             let hit = self.window_under(pos.0, pos.1);
                             if *self.hover.borrow() != hit {
+                                let old_hover = *self.hover.borrow();
+                                let before = old_hover.and_then(|i| self.window_rect(i));
+                                let after = hit.and_then(|i| self.window_rect(i));
                                 *self.hover.borrow_mut() = hit;
-                                ctx.mark_dirty_all();
+                                // 失效两处高亮矩形。
+                                if let Some(r) = before {
+                                    ctx.mark_dirty_rect(r);
+                                }
+                                if let Some(r) = after {
+                                    ctx.mark_dirty_rect(r);
+                                }
                             }
                         }
                         true
                     }
                     PointerKind::Up if p.button == MouseButton::Left => {
                         if *self.dragging.borrow() {
+                            let dirty = self.last_dirty.borrow();
+                            if !dirty.is_empty() {
+                                ctx.mark_dirty_rect(*dirty);
+                            }
                             *self.dragging.borrow_mut() = false;
                             ctx.release_capture();
                             self.finish_region(ctx);
@@ -253,17 +301,43 @@ impl Widget for OverlayWidget {
 /// 根据一次屏摄结果构造覆盖层窗口请求。
 pub fn overlay_window(
     shot: &DesktopShot,
-    state: Rc<RefCell<Option<DesktopShot>>>,
-    windows: Rc<RefCell<Vec<XWindow>>>,
+    windows: &[XWindow],
     mask: Color,
     show_tip: bool,
     tx: Sender<AppMsg>,
 ) -> Result<WindowRequest> {
     let image = Image::from_rgba(shot.image.width(), shot.image.height(), shot.image.as_raw())?;
+
+    // 一次性把窗口几何换成逻辑坐标并缓存。pid/坐标都是系统调用，
+    // 放在构造期做，鼠标移动时只做数值比较。
+    let pid = std::process::id();
+    let window_rects: Vec<Option<Rect>> = windows
+        .iter()
+        .map(|win| {
+            if win.pid().ok() == Some(pid) {
+                return None;
+            }
+            let (x, y, w, h) = (
+                win.x().ok()?,
+                win.y().ok()?,
+                win.width().ok()?,
+                win.height().ok()?,
+            );
+            Some(Rect::new(
+                shot.screen.to_logical_x(x).round() as i32,
+                shot.screen.to_logical_y(y).round() as i32,
+                (w as f32 / shot.screen.scale).round() as i32,
+                (h as f32 / shot.screen.scale).round() as i32,
+            ))
+        })
+        .collect();
+
     let anchor = Rc::new(RefCell::new((0.0_f32, 0.0_f32)));
     let current = Rc::new(RefCell::new((0.0_f32, 0.0_f32)));
     let dragging = Rc::new(RefCell::new(false));
     let hover = Rc::new(RefCell::new(None));
+    let window_rects = Rc::new(RefCell::new(window_rects));
+    let last_dirty = Rc::new(RefCell::new(Rect::new(0, 0, 0, 0)));
 
     let (w, h) = shot.screen.logical_size();
     Ok(Window::new("kapt — 框选截图", w, h)
@@ -275,8 +349,6 @@ pub fn overlay_window(
             Element::col()
                 .fill()
                 .child(Element::leaf().fill().weight(1.0).widget(OverlayWidget {
-                    shot: state.clone(),
-                    windows: windows.clone(),
                     image: image.clone(),
                     mask,
                     show_tip,
@@ -284,6 +356,8 @@ pub fn overlay_window(
                     current: current.clone(),
                     dragging: dragging.clone(),
                     hover: hover.clone(),
+                    window_rects: window_rects.clone(),
+                    last_dirty: last_dirty.clone(),
                     tx: tx.clone(),
                 }))
         }))
@@ -319,5 +393,26 @@ mod tests {
     fn parses_mask() {
         let c = parse_mask("#00000080");
         assert_eq!(c.a, 128);
+    }
+
+    #[test]
+    fn union_dirty_covers_both_selections_and_clamps_to_bounds() {
+        let bounds = Rect::new(0, 0, 1000, 800);
+        let a = Rect::new(100, 100, 200, 150);
+        let b = Rect::new(400, 300, 200, 150);
+        let d = union_dirty(a, b, bounds);
+        // 覆盖 [100,600]×[100,450]，向外扩 8px。
+        assert_eq!(d.x, 100 - DIRTY_PAD);
+        assert_eq!(d.y, 100 - DIRTY_PAD);
+        assert_eq!(d.x + d.w, 400 + 200 + DIRTY_PAD);
+        assert_eq!(d.y + d.h, 300 + 150 + DIRTY_PAD);
+
+        // 越界选区要裁剪到窗口内。
+        let huge = Rect::new(-50, -50, 2000, 2000);
+        let d = union_dirty(huge, Rect::new(0, 0, 0, 0), bounds);
+        assert_eq!(d.x, bounds.x);
+        assert_eq!(d.y, bounds.y);
+        assert!(d.x + d.w <= bounds.x + bounds.w);
+        assert!(d.y + d.h <= bounds.y + bounds.h);
     }
 }

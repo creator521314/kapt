@@ -183,26 +183,34 @@ fn run_gui(config: Config) -> Result<()> {
     let full_tx = tx.clone();
     let rec_tx = tx.clone();
 
+    let cap_hk = fallback_hotkey(&config.hotkeys.capture, "F9");
+    let full_hk = fallback_hotkey(&config.hotkeys.fullscreen, "F10");
+    let rec_hk = fallback_hotkey(&config.hotkeys.record, "F8");
+
+    // 全局热键被占用时 WindUI 会静默跳过注册，用户只看到「按了没反应」。
+    // 启动时把实际解析出的组合打到日志（RUST_LOG=info 可见），便于排查。
+    log::info!(
+        "注册全局热键：框选截图={cap_hk:?} 全屏截图={full_hk:?} 录制={rec_hk:?}\n\
+         若热键无效，通常是被系统/其他软件占用：请编辑 {:?} 更换为功能键（如 F9）。",
+        Config::path()
+    );
+
     app = app
-        .tray(tray::build_tray(tx.clone()))
-        .hotkey(
-            fallback_hotkey(&config.hotkeys.capture, "Ctrl+Alt+S"),
-            move |_| {
-                let _ = cap_tx.send(AppMsg::StartCapture);
-            },
-        )
-        .hotkey(
-            fallback_hotkey(&config.hotkeys.fullscreen, "Ctrl+Alt+F"),
-            move |_| {
-                let _ = full_tx.send(AppMsg::CaptureFull);
-            },
-        )
-        .hotkey(
-            fallback_hotkey(&config.hotkeys.record, "Ctrl+Alt+R"),
-            move |_| {
-                let _ = rec_tx.send(AppMsg::ToggleRecording);
-            },
-        );
+        .tray(tray::build_tray(
+            tx.clone(),
+            format_hotkey(&cap_hk),
+            format_hotkey(&full_hk),
+            format_hotkey(&rec_hk),
+        ))
+        .hotkey(cap_hk, move |_| {
+            let _ = cap_tx.send(AppMsg::StartCapture);
+        })
+        .hotkey(full_hk, move |_| {
+            let _ = full_tx.send(AppMsg::CaptureFull);
+        })
+        .hotkey(rec_hk, move |_| {
+            let _ = rec_tx.send(AppMsg::ToggleRecording);
+        });
 
     log::info!("kapt 已启动，按 {} 开始截图", config.hotkeys.capture);
     app.run_resident();
@@ -212,7 +220,39 @@ fn run_gui(config: Config) -> Result<()> {
 fn fallback_hotkey(raw: &str, fallback: &str) -> Hotkey {
     parse_hotkey(raw)
         .or_else(|_| parse_hotkey(fallback))
-        .unwrap_or_else(|_| Hotkey::new(Key::Char('S')).ctrl().alt())
+        .unwrap_or_else(|_| Hotkey::new(Key::F(9)))
+}
+
+/// 把 Hotkey 渲染为托盘菜单里可读的中文描述。
+fn format_hotkey(hk: &Hotkey) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if hk.mods.ctrl {
+        parts.push("Ctrl".into());
+    }
+    if hk.mods.alt {
+        parts.push("Alt".into());
+    }
+    if hk.mods.shift {
+        parts.push("Shift".into());
+    }
+    if hk.mods.meta {
+        parts.push("Win".into());
+    }
+    let key = match hk.key {
+        Key::Char(c) => c.to_string(),
+        Key::F(n) => format!("F{n}"),
+        Key::Enter => "Enter".into(),
+        Key::Space => "Space".into(),
+        Key::Tab => "Tab".into(),
+        Key::Escape => "Esc".into(),
+        Key::Up => "↑".into(),
+        Key::Down => "↓".into(),
+        Key::Left => "←".into(),
+        Key::Right => "→".into(),
+        other => format!("{other:?}"),
+    };
+    parts.push(key);
+    parts.join("+")
 }
 
 fn handle_message(
@@ -232,8 +272,7 @@ fn handle_message(
                 let mask = overlay::parse_mask(&config.overlay.mask);
                 match overlay::overlay_window(
                     &shot,
-                    Rc::new(RefCell::new(state.shot.borrow().clone())),
-                    Rc::new(RefCell::new(state.windows.borrow().clone())),
+                    &state.windows.borrow(),
                     mask,
                     config.overlay.show_size_tip,
                     tx.clone(),
