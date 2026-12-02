@@ -1,0 +1,218 @@
+# kapt 架构设计
+
+> kapt = **K**apture **A**nywhere **P**ainlessly, **T**iny & native。
+> 基于 Rust 2024 + WindUI + XCap 的轻量跨平台截图 / 标注 / 录屏工具。
+
+## 1. 目标与边界
+
+### 1.1 已确认需求
+
+| 维度 | 结论 |
+| --- | --- |
+| 交互形态 | 全局热键唤起**全屏覆盖层**，拖拽框选区域 / 点选窗口，松手即完成截取 |
+| 功能范围 | 全屏 / 区域 / 窗口截图、截图后标注、全局热键与托盘常驻、录屏与 GIF |
+| 平台策略 | Windows / macOS / Linux 三端均衡，CI 做多目标编译检查 |
+| 仓库 | `github.com/creator521314/kapt`，公共仓库，MIT 许可证 |
+
+### 1.2 非目标
+
+- 不做云同步、账号体系、OCR（首版保持零后端、零登录）。
+- 不做专业视频剪辑；录制只输出 MP4（xcap 帧 → 编码器）与 GIF。
+- 不强依赖 GTK / Qt / Electron；保持 WindUI 的小体积与原生手感。
+
+## 2. 技术选型
+
+| 领域 | 选型 | 理由 |
+| --- | --- | --- |
+| 语言版本 | Rust 2024 edition（工具链 ≥ 1.85） | 用户指定；xcap 0.9.11 亦已采用 2024 |
+| GUI | `windui` 0.39.x | 纯 Rust、tiny-skia 渲染、平台原生窗口与文字、内置全局热键 / 托盘 / 单实例；无运行时与 GC |
+| 截图 / 录屏 | `xcap` 0.9.11 | 跨 Windows / macOS / Linux(X11+Wayland)；屏幕、区域、窗口截图及 `VideoRecorder` |
+| 低层绘图 | `tiny-skia` 0.12 | 与 WindUI 共用同一渲染内核；覆盖层自绘选区无需额外依赖 |
+| 图像处理 | `image` 0.25 | 与 xcap 内部版本对齐，避免类型不兼容；PNG / JPEG / WebP 编码 |
+| 剪贴板 | `arboard` 3 | 跨平台图片剪贴板；Wayland / macOS 下回退到 WindUI 剪贴板 |
+| 配置 | `serde` + `toml` 1.1 + `directories` | 纯文本、可手工编辑、无数据库 |
+| 时间 / 命名 | `jiff` 0.2 | 现代时间库，用于截图文件名时间戳 |
+| GIF | `gif` 0.14 | 纯 Rust 编码，帧量化可控 |
+| 日志 | `log` + `env_logger` | WindUI 使用 `log` 门面，直接接管其诊断日志 |
+| CLI | `clap` 4（derive） | 预留 `--clip` / `--fullscreen` / `--record` 等无 UI 入口 |
+
+> WindUI 自身已封装 `rfd` 文件对话框、`zbus` 托盘与通知，不重复引入同类库。
+
+## 3. 总体架构
+
+```mermaid
+flowchart TB
+    subgraph UI["WindUI 应用层"]
+        Host["App::resident<br/>托盘 + 全局热键 + 单实例"]
+        Overlay["OverlayWindow<br/>自定义 Widget 绘制选区"]
+        Editor["AnnotationWindow<br/>工具栏 + 画布"]
+        Settings["SettingsWindow<br/>热键 / 格式 / 目录"]
+    end
+
+    subgraph Core["kapt-core（纯 Rust，无 UI 依赖）"]
+        Capture["capture<br/>Monitor / Window / Region"]
+        Geometry["geometry<br/>虚拟屏幕 + DPI 映射"]
+        Doc["document<br/>Annotation Document / Shape"]
+        Encode["exporter<br/>PNG/JPEG/WebP/GIF/MP4"]
+        Clip["clipboard<br/>arboard + WindUI fallback"]
+        Config["config<br/>TOML 读写 + 默认值"]
+        Record["recorder<br/>xcap VideoRecorder 封装"]
+    end
+
+    Host --> Overlay --> Editor
+    Host --> Settings
+    Overlay --> Capture
+    Overlay --> Geometry
+    Editor --> Doc
+    Editor --> Encode
+    Editor --> Clip
+    Host --> Config
+    Host --> Record
+    Record --> Encode
+```
+
+### 模块职责
+
+| 模块 | 文件 | 职责 |
+| --- | --- | --- |
+| 入口 / 宿主 | `src/main.rs` | 初始化日志与配置、注册热键与托盘、以常驻模式运行事件循环 |
+| 配置 | `src/config.rs` | `Config` 结构、默认热键、路径解析、原子写入 |
+| 几何 | `src/geometry.rs` | 合并多显示器虚拟边界；物理像素 ↔ WindUI 逻辑像素互转 |
+| 截图 | `src/capture.rs` | 封装 xcap：枚举显示器 / 窗口、全屏、区域、窗口截图，返回 `RgbaImage` |
+| 覆盖层 | `src/overlay.rs` | 自定义 `Widget`：绘制静态屏摄底图、遮罩、选区、尺寸提示；处理指针事件 |
+| 标注 | `src/editor.rs` | 标注文档模型、工具状态机、画布绘制、工具条 UI |
+| 导出 | `src/exporter.rs` | 图片格式编码、文件名生成、保存到目录 |
+| 剪贴板 | `src/clipboard.rs` | 图片写入剪贴板，双后端回退 |
+| 录制 | `src/recorder.rs` | 启动 / 停止录制，消费 `Frame`，写 GIF 或交给视频编码 |
+| 托盘 | `src/tray.rs` | 托盘菜单构造与动作分发 |
+
+## 4. 关键设计决策
+
+### 4.1 覆盖层为什么用「静态屏摄底图」而不是透明窗口
+
+WindUI 0.39 的窗口层目前只在 Linux frameless 路径上利用 ARGB visual，Windows / macOS 没有公开的 `WS_EX_LAYERED` 或 `NSWindow.alpha` 接口。若依赖透明窗口，三端行为会不一致。
+
+因此采用如下方案：
+
+1. 热键触发后，先用 xcap **把当前屏幕截图**；
+2. 创建一个 frameless、无任务栏、置顶的 WindUI 窗口，尺寸等于虚拟屏幕；
+3. 在自定义 `Widget::paint` 中把这张截图作为底图绘制，再叠加半透明遮罩与选区；
+4. 用户拖拽产生的坐标换算回物理像素，从原始截图裁剪出结果；
+5. 覆盖层关闭，打开标注窗口。
+
+好处：**完全不依赖窗口透明能力**，三端一致；截图所见即所得；代价是覆盖层显示的画面是触发瞬间的静态帧（与主流截图工具一致）。
+
+### 4.2 多显示器与 DPI
+
+- `Monitor::all()` 返回每块屏幕的 `x/y/width/height/scale_factor`；取并集得到虚拟桌面矩形。
+- 覆盖层窗口按**逻辑像素**创建：`logical_w = physical_w / scale`；选区坐标同理。
+- 裁剪时统一回到**物理像素**：`phys = logical * scale`，并 clamp 到对应显示器边界。
+- Wayland 下无法保证窗口跨屏绝对定位，退化为「主屏全屏覆盖层 + 按屏切换」；设计中保留 `Placement::Fullscreen` 与 `Placement::Absolute` 两种策略。
+
+### 4.3 截图状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Capturing: 热键 / 托盘 / CLI
+    Capturing --> Overlay: 屏摄成功
+    Capturing --> Idle: 无显示器 / 权限失败(提示)
+    Overlay --> Overlay: 拖拽更新选区
+    Overlay --> Idle: Esc
+    Overlay --> Cropping: 松开左键 / 双击窗口
+    Cropping --> Editor: 得到 RgbaImage
+    Editor --> Exporting: 保存 / 复制
+    Editor --> Idle: 取消
+    Exporting --> Idle: 完成并 Toast
+    Idle --> Recording: 录制热键
+    Recording --> Idle: 停止并编码
+```
+
+### 4.4 标注数据模型
+
+```rust
+pub enum Shape {
+    Pen { points: Vec<(f32, f32)>, color: Rgba8, width: f32 },
+    Rect { x: f32, y: f32, w: f32, h: f32, color: Rgba8, width: f32 },
+    Arrow { from: (f32, f32), to: (f32, f32), color: Rgba8, width: f32 },
+    Text { x: f32, y: f32, text: String, color: Rgba8, size: f32 },
+    Blur { x: f32, y: f32, w: f32, h: f32, radius: u8 },
+}
+
+pub struct Document {
+    pub image: RgbaImage,     // 原始截图，永不改坏
+    pub shapes: Vec<Shape>,   // 叠加层，可撤销/重做
+    /// 已被撤销、等待重做的图元；新标注会清空它
+    pub undo: Vec<Shape>,
+}
+```
+
+绘制顺序为「原图 → 形状列表 → 当前草稿形状」；导出时才把叠加层烘焙进新图像，保证无损撤销。
+
+### 4.5 录屏 / GIF
+
+- macOS / Windows 走 `Monitor::video_recorder_with_options(VideoRecorderOptions { fps, region, .. })`；Linux 上 xcap 仅实现无参 `video_recorder()`，区域与帧率选项由调用侧降采样处理，返回类型同为 `(VideoRecorder, Receiver<Frame>)`。
+- 在独立线程消费帧：
+  - **MP4**：把 RGBA 帧交给可替换的编码器后端（首版提供 `ffmpeg` 子进程管道实现，避免把重型编码库链进主程序；通过 `PipeSink` trait 抽象，便于后续切纯 Rust 编码器）。
+  - **GIF**：直接使用 `gif` crate，按配置 `fps` 抽帧、限制最大边长为 960 px，`Frame::from_rgba_speed` 量化。
+- 录制期间托盘图标切换为「录制中」，并再次按热键停止。
+- 平台限制：macOS / Linux 窗口录屏仍为 WIP，首版录制仅支持**屏幕 / 区域**；Windows 支持窗口录制。
+
+### 4.6 配置格式
+
+路径：`~/.config/kapt/config.toml`（Windows 为 `%APPDATA%\kapt\config.toml`，macOS 为 `~/Library/Application Support/kapt/config.toml`）。
+
+```toml
+[hotkeys]
+capture = "Ctrl+Alt+S"
+record  = "Ctrl+Alt+R"
+
+[output]
+dir = "~/Pictures/kapt"
+format = "png"          # png | jpeg | webp
+copy_to_clipboard = true
+filename = "kapt-{timestamp}"
+
+[overlay]
+mask = "#00000099"
+show_size_tip = true
+
+[recording]
+fps = 15
+gif_max_width = 960
+format = "gif"          # gif | mp4
+```
+
+修改配置后热键立即生效（通过 `HotkeyHandle::rebind`）。
+
+## 5. 跨平台适配与权限
+
+| 平台 | 截图权限 | 录屏权限 | 编译依赖 | 备注 |
+| --- | --- | --- | --- | --- |
+| Windows 10+ | 无 | 无 | MSVC Build Tools / Windows SDK | 使用 WGC 需启用 xcap `wgc` feature |
+| macOS 10.15+ | 屏幕录制授权 | 屏幕录制授权 | Xcode CLT | 首次运行引导至「系统设置 → 隐私与安全性」 |
+| Linux X11 | 无 | 无 | `libxcb1-dev libxrandr-dev libdbus-1-dev libgbm-dev` | 无合成器时遮罩仍可用 |
+| Linux Wayland | 需桌面门户授权 | 需 pipewire 门户 | `libpipewire-0.3-dev libwayland-dev libegl-dev libclang-dev libgbm-dev` | 窗口截图受限，优先用屏幕 / 区域 |
+
+WindUI 默认启用 `wayland` feature；如需强制 XWayland，可用 `--no-default-features --features svg,d2d` 构建。
+
+## 6. 错误模型与可观测性
+
+- 统一 `anyhow::Result` 作为应用边界错误；库内部用 `thiserror` 定义 `KaptError` 枚举（无显示器、区域越界、剪贴板失败、编码失败等）。
+- 所有错误转成 WindUI Toast 展示，同时写入 `RUST_LOG=kapt=debug` 控制的日志。
+- 关键路径（热键触发、屏摄耗时、裁剪尺寸、导出路径）打 debug 日志，便于排查「按了没反应」。
+
+## 7. 迭代路线
+
+| 版本 | 内容 |
+| --- | --- |
+| v0.1（本仓库） | 完整骨架 + 三端可编译：覆盖层选区、截图保存/复制、标注基础形状、托盘热键、GIF 录制 |
+| v0.2 | 窗口点选高亮、延时截图、固定区域记忆、配置 GUI |
+| v0.3 | MP4 编码完善、OCR 插件点、多语言（i18n） |
+
+## 8. 风险清单
+
+1. WindUI 0.39 仍在快速迭代，公开 API 可能在小版本变动 → 依赖锁定到 `0.39.x`，CI 固定工具链。
+2. xcap 的 Wayland 窗口截图与窗口录制尚未完成 → UI 层对不支持能力做置灰与提示。
+3. 全局热键是系统独占资源，冲突时静默失败 → 在设置页提供改绑入口并提示冲突。
+4. 沙箱环境只有 Linux，Windows / macOS 仅做交叉编译检查，实际交互需在这些平台实测。

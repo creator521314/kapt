@@ -1,0 +1,97 @@
+# kapt
+
+<div align="center">
+
+**K**apture **A**nywhere **P**ainlessly, **T**iny & native — 基于 Rust 2024 + WindUI + XCap 的轻量跨平台截图工具。
+
+[![CI](https://github.com/creator521314/kapt/actions/workflows/ci.yml/badge.svg)](https://github.com/creator521314/kapt/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
+</div>
+
+---
+
+## 特性 / Features
+
+- **全局热键唤起全屏覆盖层**：拖拽框选、双击全屏、点选窗口，交互对齐主流截图工具。
+- **截图后标注**：画笔、矩形、箭头、文字、马赛克，支持撤销 / 重做，原图永不破坏。
+- **跨平台**：Windows / macOS / Linux（X11 与 Wayland）一套代码。
+- **剪贴板与保存**：PNG / JPEG / WebP 自动落盘 + 一键复制，文件名带时间戳。
+- **录屏 / GIF**：基于 XCap `VideoRecorder`，GIF 纯 Rust 编码，MP4 走可选 ffmpeg 管道。
+- **零窗口常驻**：WindUI 托盘 + 全局热键，空闲不占 CPU；Release 二进制保持轻量。
+
+## 快速开始 / Quick start
+
+```bash
+# 克隆并构建
+git clone https://github.com/creator521314/kapt.git
+cd kapt
+cargo build --release
+
+# 启动后常驻托盘，按 Ctrl+Alt+S 开始截图
+./target/release/kapt
+```
+
+命令行模式：
+
+```bash
+kapt --fullscreen              # 截取虚拟桌面全屏并保存
+kapt --fullscreen --clip       # 全屏截图并复制到剪贴板
+kapt --record 5                # 录制 5 秒 GIF
+kapt --record 5 --format mp4   # 录制 5 秒 MP4（需本机安装 ffmpeg）
+```
+
+### Linux 编译依赖
+
+```bash
+sudo apt-get install pkg-config libclang-dev libxcb1-dev libxrandr-dev \
+  libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev
+```
+
+Wayland 下窗口截图受桌面门户能力限制，优先使用屏幕 / 区域截图；X11 下功能完整。
+
+### macOS 权限
+
+首次截图会触发系统「屏幕录制」授权，请在 *系统设置 → 隐私与安全性 → 屏幕录制* 中允许 kapt。
+
+## 默认热键 / Defaults
+
+| 操作 | 热键 |
+| --- | --- |
+| 唤起框选截图 | `Ctrl+Alt+S` |
+| 全屏截图 | `Ctrl+Alt+F` |
+| 开始 / 停止录制 | `Ctrl+Alt+R` |
+
+配置位于 `~/.config/kapt/config.toml`（Windows 为 `%APPDATA%\kapt\config.toml`），可直接编辑；完整字段见 [`docs/DESIGN.md`](./docs/DESIGN.md)。
+
+## 架构 / Architecture
+
+```text
+WindUI 宿主（托盘 / 热键 / 单实例）
+   ├─ OverlayWindow   自定义 Widget 绘制屏摄底图 + 选区
+   ├─ EditorWindow    标注工具条 + 自绘画布
+   └─ SettingsWindow  （规划中）
+kapt-core
+   ├─ capture / geometry   XCap 截图与多显示器 DPI 映射
+   ├─ document / exporter  标注模型、图片编码、文件名
+   ├─ recorder             XCap 帧采集 → GIF / ffmpeg
+   └─ clipboard / config   arboard + WindUI 回退
+```
+
+详细设计决策见 [`docs/DESIGN.md`](./docs/DESIGN.md)。
+
+## 路线图 / Roadmap
+
+- [x] 覆盖层区域 / 全屏 / 窗口截图
+- [x] 标注：画笔、矩形、箭头、文字、马赛克
+- [x] 全局热键 + 系统托盘
+- [x] GIF 录制；MP4 通过 ffmpeg 管道
+- [ ] 延时截图、固定区域记忆
+- [ ] 设置面板（热键改绑冲突提示）
+- [ ] macOS / Windows 真机交互回归
+
+## 许可证 / License
+
+[MIT](./LICENSE) © 2026 creator521314
+
+> 本项目为个人工具项目，不使用任何云后端，截图数据完全留在本地。

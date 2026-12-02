@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+*.pdb
+.DS_Store
+kapt-config.toml
+*.log
+.idea/
+.vscode/

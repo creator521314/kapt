@@ -1,0 +1,29 @@
+[package]
+name = "kapt"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+arboard = "3"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+env_logger = "0.11"
+gif = "0.14"
+image = { version = "0.25", features = ["png", "jpeg", "webp"] }
+imageproc = "0.27"
+jiff = "1.1"
+log = "0.4"
+rusttype = "0.9"
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2"
+tiny-skia = "0.12"
+toml = "1.1"
+windui = "0.39"
+xcap = { version = "0.9.11", features = ["image"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
