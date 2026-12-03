@@ -130,29 +130,17 @@ fn union_dirty(a: Rect, b: Rect, bounds: Rect) -> Rect {
 
 impl ToolbarLayout {
     /// 工具栏跟随选区，贴在选区下方；下方空间不足时翻到上方。
+    /// 条底宽度按内容实测——写死会随按钮增删溢出，尾部按钮悬在条外。
     fn new(sel: Selection, bounds: Rect) -> Self {
         const PAD: i32 = 8;
-        const SEP: i32 = 8;
-        const GAP: i32 = 2;
+        const SEP: i32 = 6;
         const BTN: i32 = 28;
-        const BAR_W: i32 = 688;
         const BAR_H: i32 = 44;
 
-        let mut bx = sel.x + (sel.w - BAR_W as f32) / 2.0;
-        bx = bx.clamp(
-            bounds.x as f32 + 4.0,
-            (bounds.x + bounds.w - BAR_W - 4).max(bounds.x + 4) as f32,
-        );
-        let mut by = sel.y + sel.h + 8.0;
-        if by + BAR_H as f32 > (bounds.y + bounds.h) as f32 {
-            by = sel.y - BAR_H as f32 - 8.0;
-        }
-        by = by.max(bounds.y as f32 + 4.0);
-
-        let rect = Rect::new(bx as i32, by as i32, BAR_W, BAR_H);
-        let mut buttons = Vec::with_capacity(21);
-        let mut x = rect.x + PAD;
-        let y = rect.y + (BAR_H - BTN) / 2;
+        // 先在局部坐标里排一遍按钮，量出内容宽度再定外框。
+        let mut buttons: Vec<ToolbarButton> = Vec::with_capacity(21);
+        let mut x = PAD;
+        let y = (BAR_H - BTN) / 2;
 
         fn place(buttons: &mut Vec<ToolbarButton>, x: &mut i32, y: i32, w: i32, action: Action) {
             buttons.push(ToolbarButton {
@@ -165,22 +153,41 @@ impl ToolbarLayout {
         for i in 0..Tool::ALL.len() {
             place(&mut buttons, &mut x, y, BTN, Action::Tool(i));
         }
-        x += SEP - GAP;
+        x += SEP - 2;
         for i in 0..PALETTE.len() {
             place(&mut buttons, &mut x, y, 18, Action::Color(i));
         }
-        x += SEP - GAP;
+        x += SEP - 2;
         for i in 0..WIDTHS.len() {
             place(&mut buttons, &mut x, y, 24, Action::Width(i));
         }
-        x += SEP - GAP;
+        x += SEP - 2;
         place(&mut buttons, &mut x, y, BTN, Action::Undo);
         place(&mut buttons, &mut x, y, BTN, Action::Redo);
-        x += SEP - GAP;
+        x += SEP - 2;
         place(&mut buttons, &mut x, y, 60, Action::Save);
         place(&mut buttons, &mut x, y, 48, Action::Cancel);
         place(&mut buttons, &mut x, y, 56, Action::Pin);
 
+        // 最后一个 place 多加了一个 2 的间隔，收掉。
+        let bar_w = x - 2 + PAD;
+
+        let mut bx = sel.x + (sel.w - bar_w as f32) / 2.0;
+        bx = bx.clamp(
+            bounds.x as f32 + 4.0,
+            (bounds.x + bounds.w - bar_w - 4).max(bounds.x + 4) as f32,
+        );
+        let mut by = sel.y + sel.h + 8.0;
+        if by + BAR_H as f32 > (bounds.y + bounds.h) as f32 {
+            by = sel.y - BAR_H as f32 - 8.0;
+        }
+        by = by.max(bounds.y as f32 + 4.0);
+
+        let rect = Rect::new(bx as i32, by as i32, bar_w, BAR_H);
+        for b in &mut buttons {
+            b.rect.x += rect.x;
+            b.rect.y += rect.y;
+        }
         Self { rect, buttons }
     }
 
@@ -801,6 +808,12 @@ impl Widget for OverlayWidget {
         Size::ZERO
     }
 
+    // Widget::focusable 默认 false：焦点树上没有我们，键盘事件整体丢弃
+    // （Esc / Ctrl+Z / 文字输入全部失灵）。必须显式声明可聚焦。
+    fn focusable(&self) -> bool {
+        true
+    }
+
     fn paint(
         &self,
         bounds: Rect,
@@ -846,20 +859,26 @@ impl Widget for OverlayWidget {
                         );
                     }
                 } else {
-                    self.paint_mask(canvas, bounds, None);
-                    // 高亮要画在遮罩之上，否则会被压暗到看不清。
-                    if let Some(idx) = self.hover
-                        && let Some(Some(r)) = self.window_rects.get(idx)
+                    // 悬停窗体时选框直接吸附过去：遮罩开洞露出原亮度 + 高亮边框，
+                    // 与拖拽框选的视觉完全一致。
+                    if let Some(r) = self
+                        .hover
+                        .and_then(|i| self.window_rect(i))
+                        .map(Selection::from_rect)
                     {
+                        self.paint_mask(canvas, bounds, Some(r));
+                        let sel = r;
                         canvas.stroke_round_rect(
-                            r.x as f32,
-                            r.y as f32,
-                            r.w as f32,
-                            r.h as f32,
+                            sel.x,
+                            sel.y,
+                            sel.w,
+                            sel.h,
                             0.0,
-                            2.0,
+                            1.5,
                             &Paint::fill(Color::rgba(64, 158, 255, 255)),
                         );
+                    } else {
+                        self.paint_mask(canvas, bounds, None);
                     }
                 }
             }
@@ -926,7 +945,7 @@ impl Widget for OverlayWidget {
                             self.select_fullscreen(ctx);
                             return true;
                         }
-                        // 0 尺寸选区不可见，只需擦掉正在显示的窗口高亮框。
+                        // 0 尺寸选区不可见；hover 命中窗体时选框保持吸附视觉。
                         self.pick_idx = self.hover;
                         self.hover = None;
                         if let Some(r) = self.pick_idx.and_then(|i| self.window_rect(i)) {
@@ -934,11 +953,15 @@ impl Widget for OverlayWidget {
                         }
                         self.anchor = pos;
                         self.current = pos;
-                        self.selection = Selection {
-                            x: pos.0,
-                            y: pos.1,
-                            w: 0.0,
-                            h: 0.0,
+                        self.selection = match self.pick_idx.and_then(|i| self.window_rect(i)) {
+                            // 吸附态：选框就是窗体矩形，静止时不闪烁。
+                            Some(r) => Selection::from_rect(r),
+                            None => Selection {
+                                x: pos.0,
+                                y: pos.1,
+                                w: 0.0,
+                                h: 0.0,
+                            },
                         };
                         self.drag_mode = DragMode::NewSelection;
                         ctx.capture();
@@ -956,14 +979,28 @@ impl Widget for OverlayWidget {
                                     let before = self.visual_dirty(bounds);
                                     match self.drag_mode {
                                         DragMode::NewSelection => {
-                                            self.current = pos;
-                                            self.selection = Selection {
-                                                x: self.anchor.0,
-                                                y: self.anchor.1,
-                                                w: pos.0 - self.anchor.0,
-                                                h: pos.1 - self.anchor.1,
+                                            // 吸附态下先保持窗体矩形；拖出 3px 才作废吸附、
+                                            // 从当前点重新起一个自定义框选。
+                                            let snapped = self
+                                                .pick_idx
+                                                .and_then(|idx| self.window_rect(idx))
+                                                .map(|_| {
+                                                    (pos.0 - self.anchor.0).abs() < 3.0
+                                                        && (pos.1 - self.anchor.1).abs() < 3.0
+                                                })
+                                                .unwrap_or(false);
+                                            if !snapped {
+                                                self.pick_idx = None;
+                                                self.anchor = pos;
+                                                self.current = pos;
+                                                self.selection = Selection {
+                                                    x: self.anchor.0,
+                                                    y: self.anchor.1,
+                                                    w: pos.0 - self.anchor.0,
+                                                    h: pos.1 - self.anchor.1,
+                                                }
+                                                .normalized();
                                             }
-                                            .normalized();
                                         }
                                         DragMode::MoveSelection => {
                                             self.current = pos;
@@ -1131,33 +1168,39 @@ pub fn overlay_window(
                     doc = Some(Document::new(img));
                 }
             }
-            Element::col()
-                .fill()
-                .child(Element::leaf().fill().weight(1.0).widget(OverlayWidget {
-                    shot: shot.clone(),
-                    image: image.clone(),
-                    mask,
-                    show_tip,
-                    phase,
-                    selection,
-                    doc,
-                    armed: false,
-                    tool: 0,
-                    color_idx: 4,
-                    width_idx: 1,
-                    text: String::new(),
-                    drag_mode: DragMode::None,
-                    anchor: (0.0, 0.0),
-                    current: (0.0, 0.0),
-                    move_origin: Selection::default(),
-                    pick_idx: None,
-                    points: Vec::new(),
-                    hover: None,
-                    hover_btn: None,
-                    window_rects: window_rects.clone(),
-                    bounds: Rect::new(0, 0, 0, 0),
-                    tx: tx.clone(),
-                }))
+            Element::col().fill().child(
+                // 热键唤起时窗口可能没有焦点：声明初始焦点夺到本控件，
+                // 否则第一下 Esc / 文字输入会被宿主整体丢弃。
+                Element::leaf()
+                    .fill()
+                    .weight(1.0)
+                    .autofocus_take()
+                    .widget(OverlayWidget {
+                        shot: shot.clone(),
+                        image: image.clone(),
+                        mask,
+                        show_tip,
+                        phase,
+                        selection,
+                        doc,
+                        armed: false,
+                        tool: 0,
+                        color_idx: 4,
+                        width_idx: 1,
+                        text: String::new(),
+                        drag_mode: DragMode::None,
+                        anchor: (0.0, 0.0),
+                        current: (0.0, 0.0),
+                        move_origin: Selection::default(),
+                        pick_idx: None,
+                        points: Vec::new(),
+                        hover: None,
+                        hover_btn: None,
+                        window_rects: window_rects.clone(),
+                        bounds: Rect::new(0, 0, 0, 0),
+                        tx: tx.clone(),
+                    }),
+            )
         }))
 }
 

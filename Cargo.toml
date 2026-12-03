@@ -19,7 +19,8 @@ thiserror = "2"
 tiny-skia = "0.12"
 toml = "1.1"
 windui = "0.39"
-xcap = { version = "0.9.11", features = ["image"] }
+# wgc：Windows Graphics Capture 静态截图（默认 GDI BitBlt 在 4K 多屏下要 2s+）。
+xcap = { version = "0.9.11", features = ["image", "wgc"] }
 
 # Linux：portal ScreenCast / GlobalShortcuts（GNOME Wayland 的截图与热键通路）。
 # feature 必须与 xcap 对齐：ashpd 用 async-io 而非 tokio，二者不可并存。

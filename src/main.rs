@@ -137,6 +137,22 @@ fn main() {
     }
 }
 
+/// 单实例守卫：占住本机回环端口。全局热键是系统级独占资源，两个 kapt 同时驻留时
+/// 后启动的那个热键全部静默注册失败——用户视角就是「快捷键突然全失灵」，而托盘里
+/// 图标看起来一切正常。用端口而非互斥体/锁文件：零依赖、崩溃自动释放、跨平台。
+/// 返回的 Listener 必须活到进程结束（丢弃即解锁）。
+fn acquire_single_instance() -> Result<std::net::TcpListener> {
+    const PORT: u16 = 45117;
+    match std::net::TcpListener::bind(("127.0.0.1", PORT)) {
+        Ok(listener) => Ok(listener),
+        Err(_) => Err(crate::error::KaptError::Screen(
+            "kapt 已在运行（请先从托盘图标退出旧实例）。全局热键被旧实例占用，\
+             本次启动的热键注册会全部失败"
+                .to_string(),
+        )),
+    }
+}
+
 fn run_cli(cli: &Cli, config: &Config) -> Result<()> {
     if let Some(seconds) = cli.record {
         let format = match cli.format.to_ascii_lowercase().as_str() {
@@ -172,6 +188,8 @@ fn run_cli(cli: &Cli, config: &Config) -> Result<()> {
 }
 
 fn run_gui(config: Config) -> Result<()> {
+    let _single = acquire_single_instance()?;
+
     let state = Rc::new(AppState::new(config.clone()));
     // 覆盖层是全屏窗口，软光栅每帧整窗绘制 + 上传都要走 CPU，高分屏必然卡。
     // Auto：Windows 优先 Direct2D（GPU），设备建不起来自动回退软渲染。

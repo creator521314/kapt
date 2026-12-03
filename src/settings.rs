@@ -220,6 +220,11 @@ impl Widget for SettingsWidget {
         Size::ZERO
     }
 
+    // Widget::focusable 默认 false，焦点树上没有我们 → 热键录制收不到任何按键。
+    fn focusable(&self) -> bool {
+        true
+    }
+
     fn paint(
         &self,
         bounds: Rect,
@@ -582,14 +587,18 @@ pub fn settings_window(
         .single("settings")
         .resizable(false)
         .content(move || {
-            Element::leaf().fill().weight(1.0).widget(SettingsWidget {
-                config: config.clone(),
-                hotkeys: hotkeys.clone(),
-                tx: tx.clone(),
-                capturing: None,
-                picking_dir: false,
-                hover: None,
-                rows: RefCell::new(Vec::with_capacity(7)),
-            })
+            Element::leaf()
+                .fill()
+                .weight(1.0)
+                .autofocus_take()
+                .widget(SettingsWidget {
+                    config: config.clone(),
+                    hotkeys: hotkeys.clone(),
+                    tx: tx.clone(),
+                    capturing: None,
+                    picking_dir: false,
+                    hover: None,
+                    rows: RefCell::new(Vec::with_capacity(7)),
+                })
         })
 }
