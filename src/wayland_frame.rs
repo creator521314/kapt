@@ -133,11 +133,7 @@ impl WaylandFrames {
                         .map_err(|e| format!("select_sources: {e}"))?;
 
                     let streams = sc
-                        .start(
-                            &session,
-                            None,
-                            StartCastOptions::default(),
-                        )
+                        .start(&session, None, StartCastOptions::default())
                         .await
                         .map_err(|e| format!("start: {e}"))?
                         .response()
@@ -148,8 +144,7 @@ impl WaylandFrames {
                         .first()
                         .ok_or_else(|| "未选择任何显示器".to_string())?
                         .pipe_wire_node_id();
-                    *token_for_thread.lock().unwrap() =
-                        streams.restore_token().map(String::from);
+                    *token_for_thread.lock().unwrap() = streams.restore_token().map(String::from);
                     let _keep_alive = session;
                     Ok::<u32, String>(stream)
                 });
@@ -337,12 +332,24 @@ fn run_pipewire(node_id: u32, shared: std::sync::Arc<Shared>) -> crate::error::R
         .register()?;
 
     // 请求 raw RGB(A) 格式，分辨率上限放宽到 8K。
-    let size_min = Rectangle { width: 128, height: 128 };
-    let size_lo = Rectangle { width: 1, height: 1 };
-    let size_hi = Rectangle { width: 8192, height: 8192 };
+    let size_min = Rectangle {
+        width: 128,
+        height: 128,
+    };
+    let size_lo = Rectangle {
+        width: 1,
+        height: 1,
+    };
+    let size_hi = Rectangle {
+        width: 8192,
+        height: 8192,
+    };
     let fps_default = Fraction { num: 24, denom: 1 };
     let fps_zero = Fraction { num: 0, denom: 1 };
-    let fps_max = Fraction { num: 1000, denom: 1 };
+    let fps_max = Fraction {
+        num: 1000,
+        denom: 1,
+    };
     let obj = pod::object!(
         SpaTypes::ObjectParamFormat,
         ParamType::EnumFormat,
@@ -382,9 +389,8 @@ fn run_pipewire(node_id: u32, shared: std::sync::Arc<Shared>) -> crate::error::R
         .0
         .into_inner();
 
-    let mut params = [Pod::from_bytes(&values).ok_or_else(|| {
-        KaptError::Screen("Pod 序列化失败".into())
-    })?];
+    let mut params =
+        [Pod::from_bytes(&values).ok_or_else(|| KaptError::Screen("Pod 序列化失败".into()))?];
 
     stream.connect(
         Direction::Input,

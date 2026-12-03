@@ -211,7 +211,12 @@ impl SettingsWidget {
 }
 
 impl Widget for SettingsWidget {
-    fn measure(&self, _avail: Size, _style: &windui::style::Style, _text: &mut dyn windui::text::TextEngine) -> Size {
+    fn measure(
+        &self,
+        _avail: Size,
+        _style: &windui::style::Style,
+        _text: &mut dyn windui::text::TextEngine,
+    ) -> Size {
         Size::ZERO
     }
 
@@ -379,8 +384,16 @@ impl Widget for SettingsWidget {
         cy += dir_row.h + 8;
 
         for (label, row_val, checked) in [
-            ("自动复制到剪贴板", Row::Clipboard, cfg.output.copy_to_clipboard),
-            ("框选时显示尺寸提示", Row::SizeTip, cfg.overlay.show_size_tip),
+            (
+                "自动复制到剪贴板",
+                Row::Clipboard,
+                cfg.output.copy_to_clipboard,
+            ),
+            (
+                "框选时显示尺寸提示",
+                Row::SizeTip,
+                cfg.overlay.show_size_tip,
+            ),
         ] {
             let row = Rect::new(x + 20, cy, w - 40, 40);
             if self.hover == Some(row_val) {
@@ -414,13 +427,7 @@ impl Widget for SettingsWidget {
                 }),
             );
             if checked {
-                canvas.draw_text(
-                    "✓",
-                    cb,
-                    Color::WHITE,
-                    Align::Center,
-                    &TextStyle::new(13.0),
-                );
+                canvas.draw_text("✓", cb, Color::WHITE, Align::Center, &TextStyle::new(13.0));
             }
             rows.push((row_val, row));
             cy += row.h + 8;
@@ -494,7 +501,8 @@ impl Widget for SettingsWidget {
                                 }
                             }
                             Some(Row::Clipboard) => {
-                                self.config.borrow_mut().output.copy_to_clipboard ^= true;                                self.persist(ctx);
+                                self.config.borrow_mut().output.copy_to_clipboard ^= true;
+                                self.persist(ctx);
                             }
                             Some(Row::SizeTip) => {
                                 self.config.borrow_mut().overlay.show_size_tip ^= true;
@@ -505,6 +513,9 @@ impl Widget for SettingsWidget {
                                 crate::wayland_frame::reset();
                                 ctx.toast_ok("已重置屏幕帧源，下次截图将重新请求授权");
                             }
+                            // 该行只在 Linux 绘制，其他平台不会命中；仅为让 match 穷尽。
+                            #[cfg(not(target_os = "linux"))]
+                            Some(Row::Reauth) => {}
                             None => {}
                         }
                         if was_capturing.is_some() || hit.is_some() {
@@ -571,17 +582,14 @@ pub fn settings_window(
         .single("settings")
         .resizable(false)
         .content(move || {
-            Element::leaf()
-                .fill()
-                .weight(1.0)
-                .widget(SettingsWidget {
-                    config: config.clone(),
-                    hotkeys: hotkeys.clone(),
-                    tx: tx.clone(),
-                    capturing: None,
-                    picking_dir: false,
-                    hover: None,
-                    rows: RefCell::new(Vec::with_capacity(7)),
-                })
+            Element::leaf().fill().weight(1.0).widget(SettingsWidget {
+                config: config.clone(),
+                hotkeys: hotkeys.clone(),
+                tx: tx.clone(),
+                capturing: None,
+                picking_dir: false,
+                hover: None,
+                rows: RefCell::new(Vec::with_capacity(7)),
+            })
         })
 }

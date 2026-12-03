@@ -17,9 +17,7 @@
 use std::sync::atomic::Ordering;
 use std::{fs, path::PathBuf};
 
-use ashpd::desktop::global_shortcuts::{
-    BindShortcutsOptions, GlobalShortcuts, NewShortcut,
-};
+use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
 use futures_util::StreamExt;
 use windui::prelude::Sender;
 
@@ -82,7 +80,6 @@ pub fn ensure_app_identity() {
 /// portal 状态：0 未尝试 / 1 已注册 / 2 不可用。设置界面据此展示。
 pub static PORTAL_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-const STATE_IDLE: u8 = 0;
 const STATE_BOUND: u8 = 1;
 const STATE_FAILED: u8 = 2;
 
@@ -94,7 +91,7 @@ pub fn state_label() -> &'static str {
     match state() {
         STATE_BOUND => "已通过系统门户注册（合成器全局生效）",
         STATE_FAILED => "门户不可用，回退 X11 抓键（Wayland 桌面下可能收不到）",
-        STATE_IDLE | _ => "未启用",
+        _ => "未启用",
     }
 }
 
@@ -142,7 +139,11 @@ pub fn start(tx: Sender<AppMsg>, hotkeys: &HotkeyConfig) {
                     .response()
                     .map_err(|e| format!("绑定被拒绝: {e}"))?;
                 for s in bound.shortcuts() {
-                    log::info!("portal 快捷键已确认: {} → {}", s.id(), s.trigger_description());
+                    log::info!(
+                        "portal 快捷键已确认: {} → {}",
+                        s.id(),
+                        s.trigger_description()
+                    );
                 }
 
                 let _ = tx.send(AppMsg::PortalShortcutsBound(true));

@@ -8,13 +8,13 @@ mod exporter;
 mod geometry;
 mod overlay;
 mod pin;
-mod recorder;
-#[cfg(target_os = "linux")]
-mod wayland_frame;
 #[cfg(target_os = "linux")]
 mod portal_shortcuts;
+mod recorder;
 mod settings;
 mod tray;
+#[cfg(target_os = "linux")]
+mod wayland_frame;
 
 use std::{cell::RefCell, rc::Rc, thread, time::Duration};
 
@@ -22,7 +22,7 @@ use clap::Parser;
 use image::RgbaImage;
 use windui::{
     core::EventCtx,
-    platform::TrayHandle,
+    platform::{Renderer, TrayHandle},
     prelude::{Sender, *},
 };
 use xcap::Window;
@@ -173,7 +173,11 @@ fn run_cli(cli: &Cli, config: &Config) -> Result<()> {
 
 fn run_gui(config: Config) -> Result<()> {
     let state = Rc::new(AppState::new(config.clone()));
-    let mut app = App::resident("kapt").icon(brand_icon());
+    // 覆盖层是全屏窗口，软光栅每帧整窗绘制 + 上传都要走 CPU，高分屏必然卡。
+    // Auto：Windows 优先 Direct2D（GPU），设备建不起来自动回退软渲染。
+    let mut app = App::resident("kapt")
+        .icon(brand_icon())
+        .renderer(Renderer::Auto);
 
     let quit_handle = Rc::new(RefCell::new(Some(app.tray_handle())));
     let tx_slot: Rc<RefCell<Option<Sender<AppMsg>>>> = Rc::new(RefCell::new(None));
@@ -357,7 +361,14 @@ fn open_overlay(
         w: shot.screen.logical_width() as f32,
         h: shot.screen.logical_height() as f32,
     });
-    match overlay::overlay_window(&shot, &windows, mask, config.overlay.show_size_tip, tx.clone(), initial) {
+    match overlay::overlay_window(
+        &shot,
+        &windows,
+        mask,
+        config.overlay.show_size_tip,
+        tx.clone(),
+        initial,
+    ) {
         Ok(req) => ctx.open_window(req),
         Err(err) => ctx.toast_err(format!("覆盖层创建失败: {err}")),
     }

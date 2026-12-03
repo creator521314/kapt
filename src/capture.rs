@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use image::{RgbaImage, imageops};
@@ -102,11 +103,15 @@ fn capture_via_wayland_frames(infos: Vec<MonitorInfo>) -> Result<DesktopShot> {
         .cloned()
         .ok_or(KaptError::NoMonitor)?;
     if infos.len() > 1 {
-        log::info!("Wayland 帧源覆盖单块显示器（{}×{}），多显示器下其余屏幕暂不可截", matched.width, matched.height);
+        log::info!(
+            "Wayland 帧源覆盖单块显示器（{}×{}），多显示器下其余屏幕暂不可截",
+            matched.width,
+            matched.height
+        );
     }
 
-    let screen = VirtualScreen::from_monitors(std::slice::from_ref(&matched))
-        .ok_or(KaptError::NoMonitor)?;
+    let screen =
+        VirtualScreen::from_monitors(std::slice::from_ref(&matched)).ok_or(KaptError::NoMonitor)?;
     Ok(DesktopShot {
         image,
         screen,
