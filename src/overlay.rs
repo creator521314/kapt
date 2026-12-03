@@ -8,7 +8,6 @@ use windui::{
     spec::Align,
     text::TextStyle,
 };
-use xcap::Window as XWindow;
 
 use crate::{
     AppMsg,
@@ -835,6 +834,7 @@ impl Widget for OverlayWidget {
         canvas: &mut dyn Canvas,
         _style: &windui::style::Style,
     ) {
+        crate::log_overlay_first_paint();
         canvas.draw_image(&self.image, bounds, Fit::Fill, 0.0, 1.0);
 
         match self.phase {
@@ -1129,7 +1129,7 @@ impl Widget for OverlayWidget {
 /// 根据一次屏摄结果构造覆盖层窗口请求。
 pub fn overlay_window(
     shot: &DesktopShot,
-    windows: &[XWindow],
+    window_rects: Vec<Option<Rect>>,
     mask: Color,
     show_tip: bool,
     tx: Sender<AppMsg>,
@@ -1138,29 +1138,6 @@ pub fn overlay_window(
     // 窗口内容是 'static 闭包，屏摄结果要拿走一份自己的副本。
     let shot = shot.clone();
     let image = Image::from_rgba(shot.image.width(), shot.image.height(), shot.image.as_raw())?;
-
-    // 一次性把窗口几何换成逻辑坐标并缓存。
-    let pid = std::process::id();
-    let window_rects: Vec<Option<Rect>> = windows
-        .iter()
-        .map(|win| {
-            if win.pid().ok() == Some(pid) {
-                return None;
-            }
-            let (x, y, w, h) = (
-                win.x().ok()?,
-                win.y().ok()?,
-                win.width().ok()?,
-                win.height().ok()?,
-            );
-            Some(Rect::new(
-                shot.screen.to_logical_x(x).round() as i32,
-                shot.screen.to_logical_y(y).round() as i32,
-                (w as f32 / shot.screen.scale).round() as i32,
-                (h as f32 / shot.screen.scale).round() as i32,
-            ))
-        })
-        .collect();
 
     let (w, h) = shot.screen.logical_size();
     let (origin_x, origin_y) = (shot.screen.min_x, shot.screen.min_y);

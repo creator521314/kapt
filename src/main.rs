@@ -16,7 +16,13 @@ mod tray;
 #[cfg(target_os = "linux")]
 mod wayland_frame;
 
-use std::{cell::RefCell, rc::Rc, thread, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use clap::Parser;
 use image::RgbaImage;
@@ -44,7 +50,7 @@ pub(crate) enum AppMsg {
     /// 打开设置窗口（单例）。
     OpenSettings,
     /// 后台截图线程完成：UI 线程据此构建并打开覆盖层。
-    CaptureReady(RgbaImage, VirtualScreen, bool),
+    CaptureReady(RgbaImage, VirtualScreen, Vec<Option<windui::geometry::Rect>>, bool),
     CaptureFailed(String),
     /// 覆盖层内标注完成后直接保存 / 复制，不再经过独立标注窗口。
     SaveCapture(RgbaImage),
@@ -85,6 +91,45 @@ struct AppState {
     recording: RefCell<Option<RecordingSession>>,
     /// 全局热键改绑句柄；App 构建完成后填充，设置窗口读取。
     hotkeys: Rc<RefCell<Option<HotkeySet>>>,
+}
+
+// ── 截图链路计时 ─────────────────────────────────────────────────────────────
+// 「热键按下 → 全屏变暗」横跨多个阶段（屏摄 / 窗口枚举 / 覆盖层首帧），
+// 各阶段打点输出相对触发时刻的毫秒数，方便定位 1s 级延迟卡在哪一段。
+
+/// 链路起点（Unix 毫秒时间戳），0 表示当前没有进行中的链路。
+static CAPTURE_T0_MS: AtomicU64 = AtomicU64::new(0);
+/// 覆盖层首帧只报一次，避免拖拽重绘刷屏。
+static FIRST_PAINT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn t0_mark() {
+    FIRST_PAINT_LOGGED.store(false, Ordering::Relaxed);
+    CAPTURE_T0_MS.store(unix_ms(), Ordering::Relaxed);
+}
+
+fn t0_log(stage: &str) {
+    let start = CAPTURE_T0_MS.load(Ordering::Relaxed);
+    if start == 0 {
+        return;
+    }
+    log::info!("⏱ 截图链路 [{stage}] 距触发 {}ms", unix_ms().saturating_sub(start));
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 覆盖层首帧打点（由 overlay.rs 的 paint 调用）。
+pub(crate) fn log_overlay_first_paint() {
+    if FIRST_PAINT_LOGGED
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        t0_log("覆盖层首帧");
+    }
 }
 
 impl AppState {
@@ -258,6 +303,23 @@ fn run_gui(config: Config) -> Result<()> {
     ));
 
     log::info!("kapt 已启动，按 {} 开始截图", cfg.hotkeys.capture);
+
+    // Windows：启动时预热截图管线（D3D11 设备、WGC 显示器 CaptureItem、
+    // Shcore / 版本信息库加载都在首次屏摄时才初始化，数百毫秒）。
+    // 预热让这些开销在启动时消化，热键触发的首拍就是热的。
+    // Wayland 下绝不能预热（会弹 portal 授权框），X11 抓屏本身够快也无需预热。
+    #[cfg(target_os = "windows")]
+    thread::spawn(|| {
+        let start = Instant::now();
+        match capture::capture_desktop() {
+            Ok(_) => log::info!(
+                "截图管线预热完成，耗时 {}ms；此后热键触发即时取帧",
+                start.elapsed().as_millis()
+            ),
+            Err(err) => log::warn!("截图管线预热失败: {err}"),
+        }
+    });
+
     app.run_resident();
     Ok(())
 }
@@ -286,7 +348,7 @@ fn handle_message(
                 tx.clone(),
             ));
         }
-        AppMsg::CaptureReady(image, screen, fullscreen) => {
+        AppMsg::CaptureReady(image, screen, window_rects, fullscreen) => {
             let shot = capture::DesktopShot {
                 image,
                 screen,
@@ -294,7 +356,7 @@ fn handle_message(
             };
             *state.shot.borrow_mut() = Some(shot.clone());
             *state.windows.borrow_mut() = Vec::new();
-            open_overlay(ctx, state, &config, tx, fullscreen, shot);
+            open_overlay(ctx, state, &config, tx, fullscreen, shot, window_rects);
         }
         AppMsg::CaptureFailed(err) => ctx.toast_err(format!("截图失败: {err}")),
         AppMsg::ToggleRecording => toggle_recording(ctx, state, &config),
@@ -345,14 +407,31 @@ fn handle_message(
     }
 }
 
-/// 异步启动截图：UI 线程只发消息，截屏（含首次 portal 授权等待）在后台线程完成。
+/// 异步启动截图：UI 线程只发消息，屏摄 + 窗口枚举都在后台线程完成，
 /// portal 授权弹窗可能持续几十秒，绝不能阻塞常驻应用的事件循环。
-fn start_capture(ctx: &mut EventCtx, _state: &Rc<AppState>, tx: &Sender<AppMsg>, fullscreen: bool) {
-    ctx.toast("正在准备截图…");
+fn start_capture(
+    _ctx: &mut EventCtx,
+    _state: &Rc<AppState>,
+    tx: &Sender<AppMsg>,
+    fullscreen: bool,
+) {
+    t0_mark();
+    t0_log("热键触发");
     let tx = tx.clone();
     thread::spawn(move || match capture::capture_desktop() {
         Ok(shot) => {
-            let _ = tx.send(AppMsg::CaptureReady(shot.image, shot.screen, fullscreen));
+            t0_log("屏摄完成");
+            // 窗口枚举也放后台：EnumWindows + 逐窗取元信息在 UI 线程上会
+            // 串行阻塞事件循环（首个 1s 延迟来源之一）。
+            let enum_start = Instant::now();
+            let windows = capture::list_windows().unwrap_or_default();
+            let rects = capture::to_snap_rects(&windows, &shot.screen, std::process::id());
+            log::info!(
+                "⏱ 截图链路 [窗口枚举 {} 个] 耗时 {}ms",
+                rects.iter().flatten().count(),
+                enum_start.elapsed().as_millis()
+            );
+            let _ = tx.send(AppMsg::CaptureReady(shot.image, shot.screen, rects, fullscreen));
         }
         Err(err) => {
             let _ = tx.send(AppMsg::CaptureFailed(err.to_string()));
@@ -360,7 +439,7 @@ fn start_capture(ctx: &mut EventCtx, _state: &Rc<AppState>, tx: &Sender<AppMsg>,
     });
 }
 
-/// 在 UI 线程把快照变成覆盖层窗口。窗口枚举放回 UI 线程（xcap 的 Window 非 Send）。
+/// 在 UI 线程把快照变成覆盖层窗口。
 fn open_overlay(
     ctx: &mut EventCtx,
     state: &Rc<AppState>,
@@ -368,9 +447,9 @@ fn open_overlay(
     tx: &Sender<AppMsg>,
     fullscreen: bool,
     shot: capture::DesktopShot,
+    window_rects: Vec<Option<windui::geometry::Rect>>,
 ) {
-    let windows = capture::list_windows().unwrap_or_default();
-    *state.windows.borrow_mut() = windows.clone();
+    *state.windows.borrow_mut() = Vec::new();
     let mask = overlay::parse_mask(&config.overlay.mask);
     // 选区尺寸必须来自这次刚拍到的快照，不能用上一次的尺寸。
     let initial = fullscreen.then(|| overlay::Selection {
@@ -379,15 +458,22 @@ fn open_overlay(
         w: shot.screen.logical_width() as f32,
         h: shot.screen.logical_height() as f32,
     });
+    let build_start = Instant::now();
     match overlay::overlay_window(
         &shot,
-        &windows,
+        window_rects,
         mask,
         config.overlay.show_size_tip,
         tx.clone(),
         initial,
     ) {
-        Ok(req) => ctx.open_window(req),
+        Ok(req) => {
+            log::info!(
+                "⏱ 截图链路 [覆盖层构建] 耗时 {}ms（含首帧位图上传）",
+                build_start.elapsed().as_millis()
+            );
+            ctx.open_window(req);
+        }
         Err(err) => ctx.toast_err(format!("覆盖层创建失败: {err}")),
     }
 }

@@ -2,6 +2,7 @@
 use std::time::Duration;
 
 use image::{RgbaImage, imageops};
+use windui::geometry::Rect;
 use xcap::{Monitor, Window};
 
 use crate::{
@@ -24,6 +25,7 @@ pub struct DesktopShot {
 
 /// 枚举显示器并拼接为一张虚拟桌面截图。
 pub fn capture_desktop() -> Result<DesktopShot> {
+    let t0 = std::time::Instant::now();
     let monitors = Monitor::all()?;
     if monitors.is_empty() {
         return Err(KaptError::NoMonitor);
@@ -41,6 +43,7 @@ pub fn capture_desktop() -> Result<DesktopShot> {
             monitor: m.clone(),
         });
     }
+    let enum_ms = t0.elapsed().as_millis();
 
     // GNOME / Wayland：xcap 的静态截图（Shell D-Bus / portal / wayshot）在 GNOME 上
     // 全部不可用，改走 portal ScreenCast 帧流。
@@ -51,6 +54,7 @@ pub fn capture_desktop() -> Result<DesktopShot> {
 
     let screen = VirtualScreen::from_monitors(&infos).ok_or(KaptError::NoMonitor)?;
     let mut canvas = RgbaImage::new(screen.width, screen.height);
+    let t1 = std::time::Instant::now();
     for info in &infos {
         let img = info.monitor.capture_image()?;
         imageops::overlay(
@@ -60,12 +64,44 @@ pub fn capture_desktop() -> Result<DesktopShot> {
             (info.y - screen.min_y) as i64,
         );
     }
+    log::info!(
+        "⏱ 屏摄分解：枚举显示器 {}ms，WGC 取帧+拼屏 {}ms（{} 块屏，{}×{}）",
+        enum_ms,
+        t1.elapsed().as_millis(),
+        infos.len(),
+        screen.width,
+        screen.height
+    );
 
     Ok(DesktopShot {
         image: canvas,
         screen,
         monitors: infos,
     })
+}
+
+/// 把窗口快照转成覆盖层逻辑坐标的吸附矩形；本进程的窗口排除。
+/// 必须在枚举它的同一线程里完成转换，只传纯数据跨线程。
+pub fn to_snap_rects(
+    windows: &[Window],
+    screen: &VirtualScreen,
+    own_pid: u32,
+) -> Vec<Option<Rect>> {
+    windows
+        .iter()
+        .map(|win| {
+            if win.pid().ok() == Some(own_pid) {
+                return None;
+            }
+            let (x, y, w, h) = (win.x().ok()?, win.y().ok()?, win.width().ok()?, win.height().ok()?);
+            Some(Rect::new(
+                screen.to_logical_x(x).round() as i32,
+                screen.to_logical_y(y).round() as i32,
+                (w as f32 / screen.scale).round() as i32,
+                (h as f32 / screen.scale).round() as i32,
+            ))
+        })
+        .collect()
 }
 
 /// Wayland：从常驻 portal ScreenCast 帧流取最新一帧。
