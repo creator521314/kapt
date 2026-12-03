@@ -81,6 +81,18 @@ impl Selection {
         }
     }
 
+    /// 由按下锚点与当前指针位置构造选区。锚点在整次拖拽中保持不变——
+    /// 若在 Move 里重置锚点，w/h 会恒为 0（框线消失、松手误判为全屏）。
+    fn from_drag(anchor: (f32, f32), pos: (f32, f32)) -> Self {
+        Self {
+            x: anchor.0,
+            y: anchor.1,
+            w: pos.0 - anchor.0,
+            h: pos.1 - anchor.1,
+        }
+        .normalized()
+    }
+
     fn contains(&self, p: (f32, f32)) -> bool {
         p.0 >= self.x && p.0 < self.x + self.w && p.1 >= self.y && p.1 < self.y + self.h
     }
@@ -979,27 +991,29 @@ impl Widget for OverlayWidget {
                                     let before = self.visual_dirty(bounds);
                                     match self.drag_mode {
                                         DragMode::NewSelection => {
-                                            // 吸附态下先保持窗体矩形；拖出 3px 才作废吸附、
-                                            // 从当前点重新起一个自定义框选。
-                                            let snapped = self
+                                            // 吸附态下保持窗体矩形；指针一旦拖出 3px，
+                                            // 作废吸附并把锚点**一次性**移到当前点，
+                                            // 从这里起一个自定义框选。
+                                            // 关键：普通框选（无吸附）的锚点来自 Down，
+                                            // 整段拖拽都不能改，否则 w/h 恒为 0。
+                                            let was_snapped = self.pick_idx.is_some();
+                                            let still_snapped = self
                                                 .pick_idx
                                                 .and_then(|idx| self.window_rect(idx))
-                                                .map(|_| {
+                                                .is_some_and(|_| {
                                                     (pos.0 - self.anchor.0).abs() < 3.0
                                                         && (pos.1 - self.anchor.1).abs() < 3.0
-                                                })
-                                                .unwrap_or(false);
-                                            if !snapped {
+                                                });
+                                            if was_snapped && !still_snapped {
+                                                // 脱离吸附的这一帧：锚点从按下点改为当前点，
+                                                // 只此一次。之后走普通框选分支，锚点不再变。
                                                 self.pick_idx = None;
                                                 self.anchor = pos;
+                                            }
+                                            if !still_snapped {
                                                 self.current = pos;
-                                                self.selection = Selection {
-                                                    x: self.anchor.0,
-                                                    y: self.anchor.1,
-                                                    w: pos.0 - self.anchor.0,
-                                                    h: pos.1 - self.anchor.1,
-                                                }
-                                                .normalized();
+                                                self.selection =
+                                                    Selection::from_drag(self.anchor, pos);
                                             }
                                         }
                                         DragMode::MoveSelection => {
@@ -1228,6 +1242,21 @@ mod tests {
         }
         .normalized();
         assert_eq!((s.x, s.y, s.w, s.h), (50.0, 40.0, 30.0, 20.0));
+    }
+
+    #[test]
+    fn selection_from_drag_keeps_anchor_across_moves() {
+        // 回归：锚点固定在按下点，每次 Move 用同一个 anchor 重算，
+        // 选区随指针单调增长，而不是每帧把 anchor 重置成 pos 导致 w/h 恒为 0。
+        let anchor = (100.0, 100.0);
+        let s1 = Selection::from_drag(anchor, (150.0, 160.0));
+        assert_eq!((s1.x, s1.y, s1.w, s1.h), (100.0, 100.0, 50.0, 60.0));
+        let s2 = Selection::from_drag(anchor, (240.0, 300.0));
+        assert_eq!((s2.x, s2.y, s2.w, s2.h), (100.0, 100.0, 140.0, 200.0));
+        assert!(s2.w > s1.w && s2.h > s1.h, "选区必须随拖拽增长");
+        // 反向拖拽同样以锚点为原点。
+        let s3 = Selection::from_drag(anchor, (60.0, 40.0));
+        assert_eq!((s3.x, s3.y, s3.w, s3.h), (60.0, 40.0, 40.0, 60.0));
     }
 
     #[test]

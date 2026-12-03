@@ -12,7 +12,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use windui::{
     core::{EventCtx, Widget},
-    event::{Event, Key, MouseButton, PointerKind},
+    event::{Event, Key, Mods, MouseButton, PointerKind},
     geometry::{Color, Rect, Size},
     prelude::{Sender, *},
     render::{Canvas, Paint},
@@ -59,6 +59,8 @@ struct SettingsWidget {
 
     /// 正在等待新组合的热键行。
     capturing: Option<usize>,
+    /// 捕获态下当前已按下的修饰键，用于实时回显（"Ctrl+Alt+…"）。
+    mods: Mods,
     /// 目录选择对话框正在打开。
     picking_dir: bool,
     hover: Option<Row>,
@@ -285,7 +287,26 @@ impl Widget for SettingsWidget {
             );
 
             let value = if self.capturing == Some(idx) {
-                "按下新组合键…（Esc 取消）".to_string()
+                // 实时回显已按下的修饰键：按住 Ctrl/Alt 时立刻能看到反馈，
+                // 否则用户会以为"检测不到修饰键"。
+                let mut prefix = String::new();
+                if self.mods.ctrl {
+                    prefix.push_str("Ctrl+");
+                }
+                if self.mods.alt {
+                    prefix.push_str("Alt+");
+                }
+                if self.mods.shift {
+                    prefix.push_str("Shift+");
+                }
+                if self.mods.meta {
+                    prefix.push_str("Win+");
+                }
+                if prefix.is_empty() {
+                    "按下新组合键…（Esc 取消）".to_string()
+                } else {
+                    format!("{prefix}… 再按主键")
+                }
             } else {
                 self.hotkey_display(idx)
             };
@@ -484,6 +505,7 @@ impl Widget for SettingsWidget {
                         // 目录选择对话框关闭后，任一下击事件解除防重复锁。
                         let was_capturing = self.capturing.take();
                         let was_picking = self.picking_dir;
+                        self.mods = Mods::default();
                         self.picking_dir = false;
                         drop(rows); // pick_save_dir 需要 &mut self
                         match hit {
@@ -549,12 +571,21 @@ impl Widget for SettingsWidget {
                 };
                 if k.key == Key::Escape {
                     self.capturing = None;
+                    self.mods = Mods::default();
                     self.mark_all(ctx);
                     return true;
+                }
+                // KeyEvent 自带完整修饰键状态，先更新回显；这样即使这一帧只是
+                // 单独按下 Ctrl / Alt（还不能组成热键），用户也能立刻看到反馈。
+                let new_mods = k.mods();
+                if new_mods != self.mods {
+                    self.mods = new_mods;
+                    self.mark_all(ctx);
                 }
                 match key_event_to_config(k) {
                     Some(combo) => {
                         self.capturing = None;
+                        self.mods = Mods::default();
                         self.apply_hotkey(ctx, idx, combo);
                         self.mark_all(ctx);
                         true
@@ -596,6 +627,7 @@ pub fn settings_window(
                     hotkeys: hotkeys.clone(),
                     tx: tx.clone(),
                     capturing: None,
+                    mods: Mods::default(),
                     picking_dir: false,
                     hover: None,
                     rows: RefCell::new(Vec::with_capacity(7)),

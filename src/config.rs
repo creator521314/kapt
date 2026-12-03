@@ -226,10 +226,30 @@ pub fn key_to_string(key: Key) -> Option<String> {
     Some(s)
 }
 
+/// 从 Windows 虚拟键码还原字母 / 数字键名。
+///
+/// WindUI 在 Windows 上分发按键有两条路径：无修饰时字母经 `WM_CHAR` 变成
+/// `Key::Char`；一旦按住 Ctrl/Alt，字母改走 `WM_SYSKEYDOWN` → `map_vk`，
+/// 落进 `Key::Other(VK_CODE)`（A=0x41..Z=0x5A，0=0x30..9=0x39）。若不还原，
+/// `Ctrl+Alt+S` 这类组合的主键就解析不出来，录制框看起来像"检测不到修饰键"。
+fn vk_to_key_name(vk: u32) -> Option<String> {
+    let c = match vk {
+        0x30..=0x39 => vk as u8 as char,
+        0x41..=0x5A => vk as u8 as char,
+        _ => return None,
+    };
+    Some(c.to_ascii_uppercase().to_string())
+}
+
 /// 把按键事件渲染为热键描述（"Ctrl+Alt+S"）。修饰键之外的普通键也允许，
 /// 由调用方决定是否要求组合。返回 None 表示无法表达的按键。
 pub fn key_event_to_config(key: &windui::event::KeyEvent) -> Option<String> {
-    let name = key_to_string(key.key)?;
+    // 先走具名键（F1..F12 / 方向键 / Enter 等），再尝试把 Key::Other(VK) 还原成
+    // 字母 / 数字。只用 key_to_string 会漏掉按住修饰键时的字母键。
+    let name = key_to_string(key.key).or_else(|| match key.key {
+        windui::event::Key::Other(vk) => vk_to_key_name(vk),
+        _ => None,
+    })?;
     let mut parts: Vec<&str> = Vec::with_capacity(4);
     if key.ctrl {
         parts.push("Ctrl");
@@ -387,6 +407,30 @@ mod tests {
             meta: false,
         };
         assert_eq!(key_event_to_config(&ev).as_deref(), Some("Ctrl+Alt+S"));
+    }
+
+    #[test]
+    fn key_event_with_virtual_key_and_modifiers() {
+        // 回归：Windows 上按住 Ctrl/Alt 时字母键走 WM_SYSKEYDOWN → Key::Other(VK)，
+        // 修复前只认 Key::Char，导致 Ctrl+Alt+X 这类组合录制时被当成"检测不到"。
+        let ev = windui::event::KeyEvent {
+            key: Key::Other(0x58), // VK_X
+            pressed: true,
+            shift: false,
+            ctrl: true,
+            alt: true,
+            meta: false,
+        };
+        assert_eq!(key_event_to_config(&ev).as_deref(), Some("Ctrl+Alt+X"));
+        let digit = windui::event::KeyEvent {
+            key: Key::Other(0x31), // VK_1
+            pressed: true,
+            shift: false,
+            ctrl: true,
+            alt: false,
+            meta: false,
+        };
+        assert_eq!(key_event_to_config(&digit).as_deref(), Some("Ctrl+1"));
     }
 
     #[test]
